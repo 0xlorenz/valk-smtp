@@ -20,7 +20,7 @@ fn test_key() String {
 }
 
 class FakeServer {
-    listener: shared net.TcpServer
+    listener: atomic net.TcpServer
     port: u16
     // How it behaves
     greeting: String ("220 fake.test ESMTP ready")
@@ -90,9 +90,9 @@ class LineSource {
     }
 }
 
-fn server_context(require_client_certificate: bool) ?shared net.SslServerContext {
+fn server_context(require_client_certificate: bool) ?atomic net.SslServerContext {
     @unsafe
-    let context: shared net.SslServerContext = net.SslServerContext.new(test_cert(), test_key()) ! return null
+    let context: atomic net.SslServerContext = net.SslServerContext.new(test_cert(), test_key()) ! return null
     if require_client_certificate {
         // The test certificate is its own authority
         if SSL_CTX_load_verify_locations(context.ctx.@cast(ptr), test_cert().data_cstring, null) != 1 : return null
