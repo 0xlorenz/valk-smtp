@@ -5,7 +5,7 @@ test:
 test-mailpit:
 	$(vc) build ./tests --test --run --filter "Mailpit"
 lint:
-	$(vc) build ./src --lint
+	$(vc) build ./src --lint --deny-warnings
 example:
 	$(vc) build ./example --run
 docs:
