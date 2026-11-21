@@ -4,7 +4,7 @@ Sending email from [Valk](https://valk-lang.dev): an SMTP client with STARTTLS, 
 and a message builder that writes proper MIME — text and HTML bodies, attachments, and names and
 subjects in any language. Purely written in Valk, with no os-package dependencies.
 
-Requires Valk 0.7.5 or newer.
+Requires Valk 0.9.1 or newer.
 
 ## Install
 
@@ -141,11 +141,11 @@ that differs from `From`.
 
 ## Errors
 
-Everything throws `smtp.Error`. `E.reply_code` holds the SMTP code of the reply that caused
-it (0 when there was none) and `E.reply` its text. A code from 400 to 499 is temporary: the same
-message may go through later.
+Everything throws `smtp.Error` (a tagged union with `to_string()` conversion to `String`).
+`E.reply_code` holds the SMTP code of the reply that caused it (0 when there was none) and
+`E.reply` its text. A code from 400 to 499 is temporary: the same message may go through later.
 
-| code | when |
+| variant | when |
 | --- | --- |
 | `connect` | the connection could not be opened, or the server refused it in its greeting |
 | `tls` | the TLS handshake failed, or STARTTLS was required and not offered |
@@ -160,7 +160,7 @@ message may go through later.
 
 ```rust
 client.send(message) ! {
-    if error_is(E.code, recipient) : println("No such mailbox: " + E.address)
+    if E is .recipient : println("No such mailbox: " + E.address)
     else if E.reply_code >= 400 && E.reply_code < 500 : println("Try again later: " + E.message)
     else : println(E.message)
 }

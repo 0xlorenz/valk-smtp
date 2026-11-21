@@ -50,7 +50,7 @@ test "TLS: STARTTLS is required unless it is optional" {
     let fake = fake_server()
     let running = co serve(fake)
     smtp.connect_with(fake_tls_config(fake, smtp.Security.starttls)) ! {
-        assert(error_is(E.code, tls))
+        assert(E is .tls)
         assert(E.message.contains("does not offer STARTTLS"))
         await running
         // Nothing past EHLO was said
@@ -108,7 +108,7 @@ test "TLS: an untrusted certificate is refused" {
     config.host = "localhost"
     config.security = smtp.Security.tls
     smtp.connect_with(config) ! {
-        assert(error_is(E.code, tls))
+        assert(E is .tls)
         assert(E.message.contains("certificate"))
         await running
         return
@@ -136,7 +136,7 @@ test "TLS: no password without TLS" {
     config.username = "ada@example.com"
     config.password = "secret"
     smtp.connect_with(config) ! {
-        assert(error_is(E.code, auth))
+        assert(E is .auth)
         assert(E.message.contains("without TLS"))
         await running
         assert(!fake.transcript().contains("C: AUTH"))
@@ -213,7 +213,7 @@ fn client_key_fails(key_file: String, password: String) bool {
     config.tls.private_key_file = key_file
     config.tls.key_password = password
     let client = smtp.connect_with(config) ! {
-        let failed = error_is(E.code, tls) && E.message.contains("client certificate")
+        let failed = E is .tls && E.message.contains("client certificate")
         await running
         return failed
     }

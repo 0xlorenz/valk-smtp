@@ -105,12 +105,12 @@ use valk.url
     let config = Config { timeout_ms: timeout_ms }
     if parts.scheme == "smtps" : config.security = Security.tls
     else if parts.scheme != "smtp" {
-        throw .invalid { message: "'" + parts.scheme + "' is not an smtp:// or smtps:// URL" }
+        throw .invalid("'" + parts.scheme + "' is not an smtp:// or smtps:// URL")
     }
     if parts.host.length > 0 : config.host = parts.host.trim("[").trim("]")
     let port = parts.port
     if isset(port) {
-        if port > 65535 : throw .invalid { message: "The port in the URL is out of range" }
+        if port > 65535 : throw .invalid("The port in the URL is out of range")
         config.port = port.to(u16)
     }
     config.username = url.decode(parts.user)
@@ -118,7 +118,7 @@ use valk.url
 
     if parts.query.length == 0 : return config
     each parts.query.split("&") as pair {
-        let split = pair.index_of_byte('=') ! throw .invalid { message: "'" + pair + "' in the URL has no value" }
+        let split = pair.index_of_byte('=') ! throw .invalid("'" + pair + "' in the URL has no value")
         let key = pair.range(0, split)
         let value = url.decode(pair.range(split + 1, pair.length - split - 1))
         if key == "security" {
@@ -126,20 +126,20 @@ use valk.url
             else if value == "starttls" : config.security = Security.starttls
             else if value == "starttls_optional" : config.security = Security.starttls_optional
             else if value == "tls" : config.security = Security.tls
-            else : throw .invalid { message: "'" + value + "' is not a security mode" }
+            else : throw .invalid("'" + value + "' is not a security mode")
         } else if key == "verify" {
             config.tls.verify = value != "false" && value != "0"
         } else if key == "auth" {
             if value == "plain" : config.auth = AuthMethod.plain
             else if value == "login" : config.auth = AuthMethod.login
             else if value == "auto" : config.auth = AuthMethod.auto
-            else : throw .invalid { message: "'" + value + "' is not a login mechanism" }
+            else : throw .invalid("'" + value + "' is not a login mechanism")
         } else if key == "helo_name" {
             config.helo_name = value
         } else if key == "allow_insecure_auth" {
             config.allow_insecure_auth = value == "true" || value == "1"
         } else {
-            throw .invalid { message: "'" + key + "' is not a setting of an SMTP URL" }
+            throw .invalid("'" + key + "' is not a setting of an SMTP URL")
         }
     }
     return config

@@ -254,7 +254,7 @@ test "Mailpit: several messages over one connection" {
 test "Mailpit: an untrusted certificate is refused" {
     if !mailpit_up() : return
     smtp.connect("localhost", MAILPIT_TLS_SMTP, smtp.Security.tls) ! {
-        assert(error_is(E.code, tls))
+        assert(E is .tls)
         return
     }
     assert(false)
@@ -264,7 +264,7 @@ test "Mailpit: a TLS port does not speak plain SMTP" {
     if !mailpit_up() : return
     // The server waits for a TLS handshake and the client for a greeting
     smtp.connect("127.0.0.1", MAILPIT_TLS_SMTP, smtp.Security.plain, "", "", 1000) ! {
-        assert(error_is(E.code, timeout) || error_is(E.code, closed) || error_is(E.code, protocol))
+        assert(E is .timeout || E is .closed || E is .protocol)
         return
     }
     assert(false)

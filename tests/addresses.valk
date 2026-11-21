@@ -69,7 +69,7 @@ test "Addresses: what is refused" {
     let refused: uint = 0
     each bad as text {
         smtp.parse_address(text) ! {
-            if error_is(E.code, invalid) : refused++
+            if E is .invalid : refused++
             continue
         }
         println("accepted: '" + text + "'")
@@ -77,8 +77,8 @@ test "Addresses: what is refused" {
     assert(refused == bad.length)
 
     // The limits of the parts
-    smtp.parse_address("a".pad_right('a', 65) + "@example.com") ! { assert(error_is(E.code, invalid)) }
-    smtp.parse_address("ada@" + "a".pad_right('a', 64) + ".com") ! { assert(error_is(E.code, invalid)) }
+    smtp.parse_address("a".pad_right('a', 65) + "@example.com") ! { assert(E is .invalid) }
+    smtp.parse_address("ada@" + "a".pad_right('a', 64) + ".com") ! { assert(E is .invalid) }
     assert(parsed("a".pad_right('a', 64) + "@" + "a".pad_right('a', 63) + ".com").email.length == 64 + 1 + 67)
 }
 
@@ -94,7 +94,7 @@ test "Addresses: recipients are unique" {
 
     message.bcc.append("not valid")
     message.recipients() ! {
-        assert(error_is(E.code, invalid))
+        assert(E is .invalid)
         assert(E.message.contains("bcc"))
         return
     }

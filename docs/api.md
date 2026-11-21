@@ -7,13 +7,6 @@ Namespaces: [main](#main)
 
 # main
 
-## Errors for 'main'
-
-```js
-// Thrown by every operation of this package.
-+ error Error (connect, tls, auth, sender, recipient, rejected, protocol, timeout, closed, invalid) payload { message: String, reply_code: uint (0), reply: String (""), address: String ("") }
-```
-
 ## Enums for 'main'
 
 ```js
@@ -126,6 +119,28 @@ Namespaces: [main](#main)
 
     // Returns `port`, or the usual port of `security` when it is 0.
     + fn port_or_default() u16
+}
+```
+
+```js
+// Thrown by every operation of this package.
++ union Error {
+    connect(String, uint, String)
+    tls(String, uint, String)
+    auth(String, uint, String)
+    sender(String, uint, String)
+    recipient(String, uint, String, String)
+    rejected(String, uint, String)
+    protocol(String, uint, String)
+    timeout(String)
+    closed(String, uint, String)
+    invalid(String)
+
+    + get address: String
+    + get message: String
+    + get reply: String
+    + get reply_code: uint
+    + fn to_string() String
 }
 ```
 

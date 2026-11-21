@@ -52,7 +52,7 @@ test "Settings: from a URL" {
     let refused: uint = 0
     each bad as text {
         smtp.config_from_url(text) ! {
-            if error_is(E.code, invalid) : refused++
+            if E is .invalid : refused++
             continue
         }
         println("accepted: " + text)
@@ -65,7 +65,7 @@ test "Settings: a name to introduce the client with" {
     let config = fake_config(fake)
     config.helo_name = "client.test\r\nMAIL FROM:<x@example.com>"
     smtp.connect_with(config) ! {
-        assert(error_is(E.code, invalid))
+        assert(E is .invalid)
         return
     }
     assert(false)

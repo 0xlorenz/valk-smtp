@@ -66,7 +66,7 @@ use valk.time
     /// `application/octet-stream` for an extension `fs.mime_type` does not know. Throws
     /// `invalid` when the file cannot be read.
     + fn attach_file(path: String, content_type: String ("")) !Error {
-        let data = fs.read(path) ! throw .invalid { message: "Cannot read the file '" + path + "'" }
+        let data = fs.read(path) ! throw .invalid("Cannot read the file '" + path + "'")
         let name = fs.basename(path)
         this.attach(name, content_type.length > 0 ? content_type : fs.mime_type(fs.extension(name)), data)
     }
@@ -91,13 +91,13 @@ use valk.time
     /// valid, or a header holds a line break, which could otherwise smuggle in headers of its
     /// own.
     + fn render() String !Error {
-        if trim_space(this.from).length == 0 : throw .invalid { message: "The message has no sender in `from`" }
+        if trim_space(this.from).length == 0 : throw .invalid("The message has no sender in `from`")
         let from = field_address(this.from, "from") !>
         let to = field_addresses(this.to, "to") !>
         let cc = field_addresses(this.cc, "cc") !>
         let bcc = field_addresses(this.bcc, "bcc") !>
-        if to.length + cc.length + bcc.length == 0 : throw .invalid { message: "The message has no recipients in `to`, `cc` or `bcc`" }
-        if has_line_break(this.subject) : throw .invalid { message: "The subject cannot contain a line break" }
+        if to.length + cc.length + bcc.length == 0 : throw .invalid("The message has no recipients in `to`, `cc` or `bcc`")
+        if has_line_break(this.subject) : throw .invalid("The subject cannot contain a line break")
 
         let out = ByteBuffer.new(1024 + this.text.length + this.html.length)
         let date = this.date ?? time.DateTime.now()
@@ -208,16 +208,16 @@ fn write_attachment(out: ByteBuffer, attachment: Attachment) {
 
 fn check_attachment(attachment: Attachment) !Error {
     let name = attachment.filename
-    if name.length == 0 : throw .invalid { message: "An attachment has no filename" }
-    if name.length > 255 : throw .invalid { message: "The attachment name '" + name.range(0, 40) + "...' is longer than 255 bytes" }
-    if has_line_break(name) : throw .invalid { message: "An attachment name cannot contain a line break" }
+    if name.length == 0 : throw .invalid("An attachment has no filename")
+    if name.length > 255 : throw .invalid("The attachment name '" + name.range(0, 40) + "...' is longer than 255 bytes")
+    if has_line_break(name) : throw .invalid("An attachment name cannot contain a line break")
     // Parameters such as `; charset=utf-8` may follow the type
     let type = attachment.content_type
     let ok = type.length == 0 || (type.length <= 200 && type.contains_byte('/'))
     each type as ch {
         if ch < 0x20 || ch > 0x7e : ok = false
     }
-    if !ok : throw .invalid { message: "'" + type + "' is not a MIME type" }
+    if !ok : throw .invalid("'" + type + "' is not a MIME type")
 }
 
 // Headers this package writes itself, which `headers` cannot replace
@@ -227,14 +227,14 @@ global reserved_headers: HashSet[String] (.{
 })
 
 fn check_header(name: String, value: String) !Error {
-    if name.length == 0 || name.length > 76 : throw .invalid { message: "A header name needs 1 to 76 characters" }
+    if name.length == 0 || name.length > 76 : throw .invalid("A header name needs 1 to 76 characters")
     each name as ch {
-        if ch < 33 || ch > 126 || ch == ':' : throw .invalid { message: "'" + name + "' is not a header name" }
+        if ch < 33 || ch > 126 || ch == ':' : throw .invalid("'" + name + "' is not a header name")
     }
     if reserved_headers.has(name.lower()) {
-        throw .invalid { message: "The '" + name + "' header is written by the message itself; use its property instead" }
+        throw .invalid("The '" + name + "' header is written by the message itself; use its property instead")
     }
-    if has_line_break(value) : throw .invalid { message: "The '" + name + "' header cannot contain a line break" }
+    if has_line_break(value) : throw .invalid("The '" + name + "' header cannot contain a line break")
 }
 
 fn check_message_id(id: String) !Error {
@@ -242,11 +242,11 @@ fn check_message_id(id: String) !Error {
     each id as ch {
         if ch <= 0x20 || ch > 0x7e : ok = false
     }
-    if !ok : throw .invalid { message: "'" + id + "' is not a message id; it looks like <id@example.com>" }
+    if !ok : throw .invalid("'" + id + "' is not a message id; it looks like <id@example.com>")
 }
 
 fn field_address(text: String, field: String) Address !Error {
-    return parse_address(text) ! throw .invalid { message: "In `" + field + "`: " + E.message }
+    return parse_address(text) ! throw .invalid("In `" + field + "`: " + E.message)
 }
 
 fn field_addresses(texts: Array[String], field: String) Array[Address] !Error {

@@ -7,37 +7,6 @@ Namespaces: [main](#main)
 
 # main
 
-## Errors for 'main'
-
-```js
-// Thrown by every operation of this package.
-+ error Error (connect, tls, auth, sender, recipient, rejected, protocol, timeout, closed, invalid) payload { message: String, reply_code: uint (0), reply: String (""), address: String ("") }
-```
-
-### Error
-
-Thrown by every operation of this package.
-
-- `connect`: the TCP connection could not be opened, or reading and writing failed.
-- `tls`: the TLS handshake failed, its settings could not be used, or STARTTLS was required
-  and the server does not offer it.
-- `auth`: the server rejected the credentials, offers no mechanism this package speaks, or
-  the credentials would have gone over a connection without TLS.
-- `sender`: the server refused the sender (`MAIL FROM`).
-- `recipient`: the server refused a recipient (`RCPT TO`); `address` holds which one.
-- `rejected`: the server refused the message itself, at `DATA` or after it, or the message
-  is larger than the server accepts.
-- `protocol`: the server sent something this package did not expect.
-- `timeout`: the server did not answer in time.
-- `closed`: the connection is closed, or the server answered `421` to say it is closing it.
-- `invalid`: the message or the settings cannot be used as they are: a missing sender or
-  recipient, an address that is not valid, a line break in a header, or a URL that is not
-  an SMTP URL.
-
-`reply_code` holds the three digit SMTP code of the reply that caused the error, and 0 when
-there was none. A code from 400 to 499 is temporary, so the same message may succeed later;
-one from 500 up is permanent. `reply` holds the text of that reply.
-
 ## Enums for 'main'
 
 ```js
@@ -385,6 +354,57 @@ The user name to log in with, or "" to send without logging in.
 #### port_or_default
 
 Returns `port`, or the usual port of `security` when it is 0.
+
+```js
+// Thrown by every operation of this package.
++ union Error {
+    connect(String, uint, String)
+    tls(String, uint, String)
+    auth(String, uint, String)
+    sender(String, uint, String)
+    recipient(String, uint, String, String)
+    rejected(String, uint, String)
+    protocol(String, uint, String)
+    timeout(String)
+    closed(String, uint, String)
+    invalid(String)
+
+    + get address: String
+    + get message: String
+    + get reply: String
+    + get reply_code: uint
+    + fn to_string() String
+}
+```
+
+### Error
+
+Thrown by every operation of this package.
+
+- `connect(message, reply_code, reply)`: the TCP connection could not be opened, the server
+  refused the connection in its greeting, or reading and writing failed.
+- `tls(message, reply_code, reply)`: the TLS handshake failed, its settings could not be
+  used, or STARTTLS was required and the server does not offer it.
+- `auth(message, reply_code, reply)`: the server rejected the credentials, offers no
+  mechanism this package speaks, or the credentials would have gone over a connection without
+  TLS.
+- `sender(message, reply_code, reply)`: the server refused the sender (`MAIL FROM`).
+- `recipient(message, reply_code, reply, address)`: the server refused a recipient
+  (`RCPT TO`); `address` holds which one.
+- `rejected(message, reply_code, reply)`: the server refused the message itself, at `DATA` or
+  after it, or the message is larger than the server accepts.
+- `protocol(message, reply_code, reply)`: the server sent something this package did not
+  expect.
+- `timeout(message)`: the server did not answer in time.
+- `closed(message, reply_code, reply)`: the connection is closed, or the server answered
+  `421` to say it is closing it.
+- `invalid(message)`: the message or the settings cannot be used as they are: a missing
+  sender or recipient, an address that is not valid, a line break in a header, or a URL that
+  is not an SMTP URL.
+
+`reply_code` holds the three digit SMTP code of the reply that caused the error, and 0 when
+there was none. A code from 400 to 499 is temporary, so the same message may succeed later;
+one from 500 up is permanent. `reply` holds the text of that reply.
 
 ```js
 // An email: who it is from and for, what it says, and what comes with it.

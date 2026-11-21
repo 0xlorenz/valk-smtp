@@ -119,9 +119,9 @@ test "Rendering: message id and date" {
     own.message_id = "<order-17@shop.example.com>"
     assert(render(own).contains("\r\nMessage-ID: <order-17@shop.example.com>\r\n"))
     own.message_id = "order-17"
-    own.render() ! { assert(error_is(E.code, invalid)) }
+    own.render() ! { assert(E is .invalid) }
     own.message_id = "<a@b>\r\nBcc: x@example.com"
-    own.render() ! { assert(error_is(E.code, invalid)) }
+    own.render() ! { assert(E is .invalid) }
 }
 
 test "Rendering: encoded-words" {
@@ -278,7 +278,7 @@ test "Rendering: attach_file" {
     assert(first.data == (fs.read(test_cert()) !? ""))
     assert((message.attachments.get(1) !? first).content_type == "application/x-pem-file")
     message.attach_file(__DIR__ + "/assets/missing.txt") ! {
-        assert(error_is(E.code, invalid))
+        assert(E is .invalid)
         return
     }
     assert(false)
@@ -357,7 +357,7 @@ test "Rendering: header injection is refused" {
         let message = basic()
         change(message)
         message.render() ! {
-            if error_is(E.code, invalid) : refused++
+            if E is .invalid : refused++
             continue
         }
         println("rendered anyway: " + message.subject)

@@ -26,9 +26,9 @@
 /// println(address.email)  // ada@example.com
 /// ```
 + fn parse_address(text: String) Address !Error {
-    if has_line_break(text) : throw .invalid { message: "An address cannot contain a line break" }
+    if has_line_break(text) : throw .invalid("An address cannot contain a line break")
     let value = trim_space(text)
-    if value.length == 0 : throw .invalid { message: "The address is empty" }
+    if value.length == 0 : throw .invalid("The address is empty")
 
     if value[value.length - 1] != '>' {
         check_email(value) !>
@@ -49,60 +49,60 @@
         else if ch == '<' && !quoted : open = i
         i++
     }
-    if !isset(open) : throw .invalid { message: "'" + text + "' has a '>' without a '<'" }
+    if !isset(open) : throw .invalid("'" + text + "' has a '>' without a '<'")
     let email = value.range(open + 1, value.length - open - 2)
-    check_email(email) ! throw .invalid { message: "'" + text + "' is not a valid address: " + E.message }
+    check_email(email) ! throw .invalid("'" + text + "' is not a valid address: " + E.message)
     let name = trim_space(value.range(0, open))
     if name.length >= 2 && name[0] == '"' && name[name.length - 1] == '"' {
         name = unquote(name.range(1, name.length - 2))
     } else if name.contains_byte('<') || name.contains_byte('>') {
-        throw .invalid { message: "'" + text + "' has more than one address; a name with '<' or '>' needs quotes" }
+        throw .invalid("'" + text + "' has more than one address; a name with '<' or '>' needs quotes")
     }
     return Address { name: name, email: email }
 }
 
 // Checks the address itself, `local@domain`
 fn check_email(email: String) !Error {
-    let at = email.index_of_byte('@') ! throw .invalid { message: "'" + email + "' has no '@'" }
+    let at = email.index_of_byte('@') ! throw .invalid("'" + email + "' has no '@'")
     let local = email.range(0, at)
     let domain = email.range(at + 1, email.length - at - 1)
-    if local.length == 0 || local.length > 64 : throw .invalid { message: "'" + email + "' needs 1 to 64 characters before the '@'" }
-    if domain.length == 0 || domain.length > 255 : throw .invalid { message: "'" + email + "' needs 1 to 255 characters after the '@'" }
+    if local.length == 0 || local.length > 64 : throw .invalid("'" + email + "' needs 1 to 64 characters before the '@'")
+    if domain.length == 0 || domain.length > 255 : throw .invalid("'" + email + "' needs 1 to 255 characters after the '@'")
 
     let previous: u8 = '.'
     each local as ch {
-        if ch > 0x7f : throw .invalid { message: "'" + email + "' is not ASCII; internationalized addresses are not supported" }
+        if ch > 0x7f : throw .invalid("'" + email + "' is not ASCII; internationalized addresses are not supported")
         if ch == '.' {
-            if previous == '.' : throw .invalid { message: "'" + email + "' has a '.' in the wrong place" }
+            if previous == '.' : throw .invalid("'" + email + "' has a '.' in the wrong place")
         } else if !is_atext(ch) {
-            throw .invalid { message: "'" + email + "' has a character that is not allowed before the '@'" }
+            throw .invalid("'" + email + "' has a character that is not allowed before the '@'")
         }
         previous = ch
     }
-    if previous == '.' : throw .invalid { message: "'" + email + "' has a '.' in the wrong place" }
+    if previous == '.' : throw .invalid("'" + email + "' has a '.' in the wrong place")
 
     // An address literal: [192.0.2.1] or [IPv6:2001:db8::1]
     if domain[0] == '[' && domain[domain.length - 1] == ']' {
         each domain.range(1, domain.length - 2) as ch {
             let ok = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '.' || ch == ':'
-            if !ok : throw .invalid { message: "'" + email + "' has an address literal that is not valid" }
+            if !ok : throw .invalid("'" + email + "' has an address literal that is not valid")
         }
         return
     }
     let label: uint = 0
     each domain as ch {
-        if ch > 0x7f : throw .invalid { message: "'" + email + "' is not ASCII; internationalized addresses are not supported" }
+        if ch > 0x7f : throw .invalid("'" + email + "' is not ASCII; internationalized addresses are not supported")
         if ch == '.' {
-            if label == 0 : throw .invalid { message: "'" + email + "' has an empty part in its domain" }
+            if label == 0 : throw .invalid("'" + email + "' has an empty part in its domain")
             label = 0
             continue
         }
         let ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-'
-        if !ok : throw .invalid { message: "'" + email + "' has a character that is not allowed in a domain" }
+        if !ok : throw .invalid("'" + email + "' has a character that is not allowed in a domain")
         label++
-        if label > 63 : throw .invalid { message: "'" + email + "' has a domain part longer than 63 characters" }
+        if label > 63 : throw .invalid("'" + email + "' has a domain part longer than 63 characters")
     }
-    if label == 0 : throw .invalid { message: "'" + email + "' has an empty part in its domain" }
+    if label == 0 : throw .invalid("'" + email + "' has an empty part in its domain")
 }
 
 // The characters of an atom (RFC 5322), which need no quotes

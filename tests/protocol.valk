@@ -196,7 +196,7 @@ test "Protocol: multi-line EHLO extensions" {
 
     // SIZE 20 is less than any message
     client.send(simple_message()) ! {
-        assert(error_is(E.code, rejected))
+        assert(E is .rejected)
         assert(E.message.contains("at most 20"))
     }
     client.close()

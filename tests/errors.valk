@@ -6,11 +6,12 @@ test "Errors: a refused recipient" {
     let running = co serve(fake)
     let client = smtp.connect_with(fake_config(fake)) ! { println(E.message) assert(false) return }
     client.send(simple_message()) ! {
-        assert(error_is(E.code, recipient))
+        assert(E is .recipient)
         assert(E.address == "cid@example.com")
         assert(E.reply_code == 550)
         assert(E.reply == "5.1.1 <cid@example.com>: Recipient address rejected")
         assert(E.message.contains("<cid@example.com>"))
+        assert(E.to_string() == E.message && "%{E}" == E.message)
     }
     // No data went out, and the next message starts with a clean slate
     assert(fake.messages.length == 0)
@@ -32,7 +33,7 @@ test "Errors: a refused sender" {
     let running = co serve(fake)
     let client = smtp.connect_with(fake_config(fake)) ! { println(E.message) assert(false) return }
     client.send(simple_message()) ! {
-        assert(error_is(E.code, sender))
+        assert(E is .sender)
         assert(E.reply_code == 553)
         client.close()
         await running
@@ -48,7 +49,7 @@ test "Errors: a refused message" {
     let running = co serve(fake)
     let client = smtp.connect_with(fake_config(fake)) ! { println(E.message) assert(false) return }
     client.send(simple_message()) ! {
-        assert(error_is(E.code, rejected))
+        assert(E is .rejected)
         assert(E.reply_code == 554)
         assert(E.reply == "5.7.1 Message rejected as spam")
         client.close()
@@ -67,7 +68,7 @@ test "Errors: a refused login" {
     config.password = "wrong"
     config.allow_insecure_auth = true
     smtp.connect_with(config) ! {
-        assert(error_is(E.code, auth))
+        assert(E is .auth)
         assert(E.reply_code == 535)
         await running
         return
@@ -84,7 +85,7 @@ test "Errors: no login mechanism in common" {
     config.password = "secret"
     config.allow_insecure_auth = true
     smtp.connect_with(config) ! {
-        assert(error_is(E.code, auth))
+        assert(E is .auth)
         assert(E.message.contains("CRAM-MD5 XOAUTH2"))
         await running
         return
@@ -101,7 +102,7 @@ test "Errors: a server that does not offer to log in" {
     config.password = "secret"
     config.allow_insecure_auth = true
     smtp.connect_with(config) ! {
-        assert(error_is(E.code, auth))
+        assert(E is .auth)
         await running
         return
     }
@@ -113,7 +114,7 @@ test "Errors: a greeting that refuses" {
     fake.greeting = "554 5.3.2 Too busy, try later"
     let running = co serve(fake)
     smtp.connect_with(fake_config(fake)) ! {
-        assert(error_is(E.code, connect))
+        assert(E is .connect)
         assert(E.reply_code == 554)
         assert(E.reply == "5.3.2 Too busy, try later")
         await running
@@ -127,7 +128,7 @@ test "Errors: something that is not SMTP" {
     fake.greeting = "HTTP/1.1 400 Bad Request"
     let running = co serve(fake)
     smtp.connect_with(fake_config(fake)) ! {
-        assert(error_is(E.code, protocol))
+        assert(E is .protocol)
         await running
         return
     }
@@ -139,7 +140,7 @@ test "Errors: a server that closes the connection" {
     fake.greeting = "421 4.3.2 Service shutting down"
     let running = co serve(fake)
     smtp.connect_with(fake_config(fake)) ! {
-        assert(error_is(E.code, connect))
+        assert(E is .connect)
         assert(E.reply_code == 421)
         await running
         return
@@ -153,7 +154,7 @@ test "Errors: a server that closes in the middle" {
     let running = co serve(fake)
     let client = smtp.connect_with(fake_config(fake)) ! { println(E.message) assert(false) return }
     client.send(simple_message()) ! {
-        assert(error_is(E.code, closed))
+        assert(E is .closed)
         assert(E.reply_code == 421)
         assert(client.closed)
         await running
@@ -169,7 +170,7 @@ test "Errors: a server that does not answer" {
     let config = fake_config(fake)
     config.timeout_ms = 300
     smtp.connect_with(config) ! {
-        assert(error_is(E.code, timeout))
+        assert(E is .timeout)
         await running
         return
     }
@@ -179,7 +180,7 @@ test "Errors: a server that does not answer" {
 test "Errors: nothing listens" {
     // A privileged port, which no test can be listening on
     smtp.connect("127.0.0.1", 1, smtp.Security.plain) ! {
-        assert(error_is(E.code, connect))
+        assert(E is .connect)
         assert(E.message.contains("127.0.0.1"))
         return
     }
@@ -195,7 +196,7 @@ test "Errors: data smuggled in before the TLS handshake" {
     config.security = smtp.Security.starttls
     config.tls = .{ verify: false }
     smtp.connect_with(config) ! {
-        assert(error_is(E.code, tls))
+        assert(E is .tls)
         assert(E.message.contains("before the TLS handshake"))
         await running
         return
@@ -211,7 +212,7 @@ test "Errors: a closed client" {
     client.close() // a second close does nothing
     await running
     client.send(simple_message()) ! {
-        assert(error_is(E.code, closed))
+        assert(E is .closed)
         return
     }
     assert(false)
@@ -222,15 +223,15 @@ test "Errors: a message that cannot be sent" {
     let running = co serve(fake)
     let client = smtp.connect_with(fake_config(fake)) ! { println(E.message) assert(false) return }
     let message = smtp.Message { from: "a@example.com", text: "nobody to send to" }
-    client.send(message) ! { assert(error_is(E.code, invalid)) }
+    client.send(message) ! { assert(E is .invalid) }
     message.to = .{ "not an address" }
-    client.send(message) ! { assert(error_is(E.code, invalid)) }
+    client.send(message) ! { assert(E is .invalid) }
     message.to = .{ "b@example.com" }
     message.subject = "Hi\r\nBcc: victim@example.com"
-    client.send(message) ! { assert(error_is(E.code, invalid)) }
-    client.send_raw("a@example.com", .{}, "Subject: x\r\n\r\nx") ! { assert(error_is(E.code, invalid)) }
-    client.send_raw("a@example.com>\r\nRCPT TO:<victim@example.com", .{ "b@example.com" }, "x") ! { assert(error_is(E.code, invalid)) }
-    client.send_raw("a@example.com", .{ "b@example.com> NOTIFY=NEVER" }, "x") ! { assert(error_is(E.code, invalid)) }
+    client.send(message) ! { assert(E is .invalid) }
+    client.send_raw("a@example.com", .{}, "Subject: x\r\n\r\nx") ! { assert(E is .invalid) }
+    client.send_raw("a@example.com>\r\nRCPT TO:<victim@example.com", .{ "b@example.com" }, "x") ! { assert(E is .invalid) }
+    client.send_raw("a@example.com", .{ "b@example.com> NOTIFY=NEVER" }, "x") ! { assert(E is .invalid) }
     client.close()
     assert(await running == "ok")
     // None of it reached the server
