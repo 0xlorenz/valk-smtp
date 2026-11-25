@@ -4,7 +4,7 @@ Sending email from [Valk](https://valk-lang.dev): an SMTP client with STARTTLS, 
 and a message builder that writes proper MIME — text and HTML bodies, attachments, and names and
 subjects in any language. Purely written in Valk, with no os-package dependencies.
 
-Requires Valk 0.9.1 or newer.
+Requires Valk 0.10.0 or newer.
 
 ## Install
 

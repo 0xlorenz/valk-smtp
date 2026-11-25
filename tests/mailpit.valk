@@ -207,7 +207,7 @@ test "Mailpit: implicit TLS with AUTH LOGIN" {
 test "Mailpit: text outside ASCII" {
     if !mailpit_up() : return
     let token = unique_token()
-    let long_line = "Lorem ipsum ".pad_right('x', 1500)
+    let long_line = "Lorem ipsum ".pad_right(1500, 'x')
     let message = smtp.Message {
         from: "Zoë Ångström <zoe@example.com>"
         to: .{ "Jürgen Müller <juergen@example.com>" }

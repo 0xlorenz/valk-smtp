@@ -181,7 +181,7 @@ test "Rendering: long headers fold" {
     assert(decoded.to_string() == long)
 
     // A single word too long for any line
-    message.subject = "x".pad_right('x', 3000)
+    message.subject = "x".pad_right(3000, 'x')
     let very_long = render(message)
     assert(wire_safe(very_long))
     assert(longest_line(very_long.range(0, very_long.index_of("\r\n\r\n") !? 0)) <= 76)
@@ -296,7 +296,7 @@ test "Rendering: quoted-printable and base64 bodies" {
     assert(render(message).ends_with("\r\n\r\nCaf=C3=A9, the place\r\n"))
 
     // A line too long to send as it is breaks softly, and nothing is lost
-    let long = "=".pad_right('a', 2000)
+    let long = "=".pad_right(2000, 'a')
     message.text = long
     let soft = render(message)
     assert(wire_safe(soft))
@@ -347,7 +347,7 @@ test "Rendering: header injection is refused" {
         fn(m: smtp.Message) { m.attach("a.txt", "text/plain\r\nX-Evil: 1", "x") },
         fn(m: smtp.Message) { m.attach("a.txt", "text plain", "x") },
         fn(m: smtp.Message) { m.attach("a.txt", "tëxt/plain", "x") },
-        fn(m: smtp.Message) { m.headers.set("X-".pad_right('a', 77), "a") },
+        fn(m: smtp.Message) { m.headers.set("X-".pad_right(77, 'a'), "a") },
         fn(m: smtp.Message) { m.attach("", "text/plain", "x") },
         fn(m: smtp.Message) { m.from = "" },
         fn(m: smtp.Message) { m.to = .{} m.cc = .{} m.bcc = .{} },
@@ -367,11 +367,11 @@ test "Rendering: header injection is refused" {
 
 test "Rendering: every line stays short" {
     let message = basic()
-    message.subject = "S".pad_right('s', 1200)
-    message.text = "T".pad_right('t', 5000) + "\n" + "ü".pad_right('u', 3000)
-    message.html = "<p>" + "h".pad_right('h', 4000) + "</p>"
-    message.attach("big.bin", "application/octet-stream", "b".pad_right('b', 10000))
-    message.headers.set("X-Long", "v".pad_right('v', 2000))
+    message.subject = "S".pad_right(1200, 's')
+    message.text = "T".pad_right(5000, 't') + "\n" + "ü".pad_right(3000, 'u')
+    message.html = "<p>" + "h".pad_right(4000, 'h') + "</p>"
+    message.attach("big.bin", "application/octet-stream", "b".pad_right(10000, 'b'))
+    message.headers.set("X-Long", "v".pad_right(2000, 'v'))
     let rendered = render(message)
     assert(wire_safe(rendered))
     assert(longest_line(rendered) <= 998)
