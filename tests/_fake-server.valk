@@ -1,4 +1,5 @@
 use smtp
+use valk.crypto
 use valk.net
 
 // A scripted SMTP server that runs in the test process. It serves one connection, answers the
@@ -24,12 +25,15 @@ class FakeServer {
     port: u16
     // How it behaves
     greeting: String ("220 fake.test ESMTP ready")
+    extra_greeting_lines: uint (0) // sends this many `220-line` continuation lines before `greeting`
     extensions: Array[String] (.{ "SIZE 1000000", "AUTH PLAIN LOGIN", "8BITMIME" })
     starttls: bool (false) // offer STARTTLS
     implicit_tls: bool (false) // TLS from the first byte
     require_client_certificate: bool (false) // refuse a TLS client without the test certificate
     ehlo: bool (true) // false answers EHLO with 502, like a server that only knows HELO
     auth_ok: bool (true) // false answers the credentials with 535
+    cram_challenge: String ("<1896.697170952@postoffice.reston.mci.net>") // RFC 2195 test vector
+    oauth_error_challenge: String ("eyJzdGF0dXMiOiI0MDAifQ==") // base64(`{"status":"400"}`)
     reject: Array[String] (.{}) // recipients answered with 550
     mail_reply: String ("250 2.1.0 Ok")
     data_reply: String ("250 2.0.0 Ok: queued as FAKE1")
@@ -120,8 +124,17 @@ fn serve(fake: FakeServer) String {
         con.close() _
         return "ok"
     }
+    if fake.extra_greeting_lines > 0 {
+        let g: uint = 0
+        while g < fake.extra_greeting_lines {
+            if !fake.say(con, "220-line " + g) : return "write failed"
+            g++
+        }
+    }
     if !fake.say(con, fake.greeting) : return "write failed"
 
+    let have_mail = false
+    let have_rcpt = false
     while true {
         let raw = source.next() ?! break
         if !raw.ends_with("\r\n") : fake.bare_newline = true
@@ -152,6 +165,11 @@ fn serve(fake: FakeServer) String {
             fake.say(con, "220 2.0.0 Ready to start TLS")
             if !accept_tls(fake, con) : return "TLS handshake failed"
             source = LineSource { con: con }
+        } else if command == "AUTH PLAIN" {
+            fake.say(con, "334 ")
+            let creds = source.next() ?! break
+            fake.lines.append("C: " + creds.rtrim("\n").rtrim("\r"))
+            fake.say(con, fake.auth_ok ? "235 2.7.0 Authentication successful" : "535 5.7.8 Error: authentication failed")
         } else if command.starts_with("AUTH PLAIN ") {
             fake.say(con, fake.auth_ok ? "235 2.7.0 Authentication successful" : "535 5.7.8 Error: authentication failed")
         } else if command == "AUTH LOGIN" {
@@ -162,16 +180,63 @@ fn serve(fake: FakeServer) String {
             let pass = source.next() ?! break
             fake.lines.append("C: " + pass.rtrim("\n").rtrim("\r"))
             fake.say(con, fake.auth_ok ? "235 2.7.0 Authentication successful" : "535 5.7.8 Error: authentication failed")
+        } else if command == "AUTH CRAM-MD5" {
+            fake.say(con, "334 " + crypto.base64_encode(fake.cram_challenge))
+            let resp = source.next() ?! break
+            fake.lines.append("C: " + resp.rtrim("\n").rtrim("\r"))
+            fake.say(con, fake.auth_ok ? "235 2.7.0 Authentication successful" : "535 5.7.8 Error: authentication failed")
+        } else if command == "AUTH XOAUTH2" || command.starts_with("AUTH XOAUTH2 ") {
+            if command == "AUTH XOAUTH2" {
+                fake.say(con, "334 ")
+                let tok = source.next() ?! break
+                fake.lines.append("C: " + tok.rtrim("\n").rtrim("\r"))
+            }
+            if fake.auth_ok {
+                fake.say(con, "235 2.7.0 Authentication successful")
+            } else {
+                fake.say(con, "334 " + fake.oauth_error_challenge)
+                let ack = source.next() ?! break
+                fake.lines.append("C: " + ack.rtrim("\n").rtrim("\r"))
+                fake.say(con, "535 5.7.8 Error: authentication failed")
+            }
+        } else if command == "AUTH OAUTHBEARER" || command.starts_with("AUTH OAUTHBEARER ") {
+            if command == "AUTH OAUTHBEARER" {
+                fake.say(con, "334 ")
+                let tok = source.next() ?! break
+                fake.lines.append("C: " + tok.rtrim("\n").rtrim("\r"))
+            }
+            if fake.auth_ok {
+                fake.say(con, "235 2.7.0 Authentication successful")
+            } else {
+                fake.say(con, "334 " + fake.oauth_error_challenge)
+                let ack = source.next() ?! break
+                fake.lines.append("C: " + ack.rtrim("\n").rtrim("\r"))
+                fake.say(con, "535 5.7.8 Error: authentication failed")
+            }
         } else if command.starts_with("MAIL FROM:") {
+            have_mail = fake.mail_reply.starts_with("250")
+            have_rcpt = false
             fake.say(con, fake.mail_reply)
         } else if command.starts_with("RCPT TO:") {
+            if !have_mail {
+                fake.say(con, "503 5.5.1 Error: need MAIL command")
+                continue
+            }
             let rejected = false
             each fake.reject as address {
                 if line.contains("<" + address + ">") : rejected = true
             }
-            if rejected : fake.say(con, "550 5.1.1 " + line.range(8, line.length - 8) + ": Recipient address rejected")
-            else : fake.say(con, "250 2.1.5 Ok")
+            if rejected {
+                fake.say(con, "550 5.1.1 " + line.range(8, line.length - 8) + ": Recipient address rejected")
+            } else {
+                have_rcpt = true
+                fake.say(con, "250 2.1.5 Ok")
+            }
         } else if command == "DATA" {
+            if !have_rcpt {
+                fake.say(con, "503 5.5.1 Error: need RCPT command")
+                continue
+            }
             fake.say(con, "354 End data with <CR><LF>.<CR><LF>")
             let raw_data = ByteBuffer.new()
             let data = ByteBuffer.new()
@@ -184,11 +249,17 @@ fn serve(fake: FakeServer) String {
                 if data_line.starts_with(".") : data.write(data_line.range(1, data_line.length - 1))
                 else : data.write(data_line)
             }
+            have_mail = false
+            have_rcpt = false
             fake.messages.append(data.to_string())
             fake.raw_messages.append(raw_data.to_string())
             fake.lines.append("C: <message>")
             fake.say(con, fake.data_reply)
-        } else if command == "RSET" || command == "NOOP" {
+        } else if command == "RSET" {
+            have_mail = false
+            have_rcpt = false
+            fake.say(con, "250 2.0.0 Ok")
+        } else if command == "NOOP" {
             fake.say(con, "250 2.0.0 Ok")
         } else if command == "QUIT" {
             fake.say(con, "221 2.0.0 Bye")

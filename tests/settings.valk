@@ -41,12 +41,34 @@ test "Settings: from a URL" {
     let optional = smtp.config_from_url("smtp://localhost?security=starttls_optional") ! { assert(false) return }
     assert(optional.security == smtp.Security.starttls_optional)
 
+    let extended = smtp.config_from_url("smtps://127.0.0.1:2465?auth=cram_md5&timeout_ms=12000&server_name=mail.example.com&ca_file=/etc/ssl/ca.pem&pipelining=false") ! { println(E.message) assert(false) return }
+    assert(extended.auth == smtp.AuthMethod.cram_md5)
+    assert(extended.timeout_ms == 12000)
+    assert((extended.tls.server_name ?? "") == "mail.example.com")
+    assert((extended.tls.ca_file ?? "") == "/etc/ssl/ca.pem")
+    assert(!extended.pipelining)
+
+    let cram_dash = smtp.config_from_url("smtp://example.com?auth=cram-md5") ! { assert(false) return }
+    assert(cram_dash.auth == smtp.AuthMethod.cram_md5)
+    let xo = smtp.config_from_url("smtp://example.com?auth=xoauth2") ! { assert(false) return }
+    assert(xo.auth == smtp.AuthMethod.xoauth2)
+    let ob = smtp.config_from_url("smtp://example.com?auth=oauthbearer") ! { assert(false) return }
+    assert(ob.auth == smtp.AuthMethod.oauthbearer)
+
     let bad = Array[String]{
         "http://example.com",
+        "smtp://",
+        "smtps://",
         "smtp://example.com?security=maybe",
-        "smtp://example.com?auth=cram-md5",
+        "smtp://example.com?auth=gssapi",
         "smtp://example.com?colour=blue",
         "smtp://example.com?verify",
+        "smtp://example.com?verify=no",
+        "smtp://example.com?allow_insecure_auth=yes",
+        "smtp://example.com?pipelining=maybe",
+        "smtp://example.com?timeout_ms=abc",
+        "smtp://example.com?server_name=",
+        "smtp://example.com?ca_file=",
         "smtp://example.com:99999",
     }
     let refused: uint = 0
@@ -62,11 +84,23 @@ test "Settings: from a URL" {
 
 test "Settings: a name to introduce the client with" {
     let fake = fake_server()
-    let config = fake_config(fake)
-    config.helo_name = "client.test\r\nMAIL FROM:<x@example.com>"
-    smtp.connect_with(config) ! {
-        assert(E is .invalid)
-        return
+    let bad_names = Array[String]{
+        "client.test\r\nMAIL FROM:<x@example.com>",
+        "client\ttest",
+        "client test",
+        "client\x00test",
+        "cliënt.test",
+        "a".pad_right(256, 'a'),
     }
-    assert(false)
+    let refused: uint = 0
+    each bad_names as name {
+        let config = fake_config(fake)
+        config.helo_name = name
+        smtp.connect_with(config) ! {
+            if E is .invalid : refused++
+            continue
+        }
+        println("accepted helo_name: " + name)
+    }
+    assert(refused == bad_names.length)
 }

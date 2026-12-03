@@ -1,4 +1,5 @@
 use smtp
+use valk.net
 
 // Settings that trust the fake server's own certificate
 fn fake_tls_config(fake: FakeServer, security: smtp.Security) smtp.Config {
@@ -227,4 +228,42 @@ test "TLS: client certificate errors" {
     assert(client_key_fails(test_asset("key-encrypted.pem"), ""))
     assert(client_key_fails(test_asset("other-key.pem"), ""))
     assert(client_key_fails(test_asset("missing.pem"), ""))
+}
+
+test "TLS: server_name override and min/max TLS version" {
+    // Connect by IP 127.0.0.1 while verifying SNI/hostname against "localhost"
+    let fake = fake_server()
+    fake.implicit_tls = true
+    let running = co serve(fake)
+    let config = fake_config(fake)
+    config.host = "127.0.0.1"
+    config.security = smtp.Security.tls
+    config.tls = .{
+        ca_file: test_cert()
+        server_name: "localhost"
+        min_version: net.TlsVersion.tls_1_2
+        max_version: net.TlsVersion.tls_1_3
+    }
+    let client = smtp.connect_with(config) ! { println(E.message) assert(false) return }
+    assert(client.tls_active)
+    client.close()
+    assert(await running == "ok")
+
+    // Wrong server_name fails certificate hostname check
+    let fake2 = fake_server()
+    fake2.implicit_tls = true
+    let run2 = co serve(fake2)
+    let config2 = fake_config(fake2)
+    config2.host = "127.0.0.1"
+    config2.security = smtp.Security.tls
+    config2.tls = .{
+        ca_file: test_cert()
+        server_name: "wrong.example.com"
+    }
+    smtp.connect_with(config2) ! {
+        assert(E is .tls)
+        await run2
+        return
+    }
+    assert(false)
 }

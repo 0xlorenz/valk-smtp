@@ -1,4 +1,5 @@
 use valk.crypto
+use valk.io
 
 // Header lines are folded to stay within this many characters. RFC 5322 asks for 78, and
 // RFC 2047 for 76 on lines that carry encoded-words, so 76 serves both.
@@ -7,26 +8,72 @@ value LINE_LIMIT (76)
 value WORD_BYTES (39)
 // The hard limit of RFC 5322 for any line, without its CRLF
 value MAX_LINE_LENGTH (998)
+// Internal flush threshold for streaming MIME rendering
+value STREAM_BUF_SIZE (8192)
+// Input bytes per base64 MIME line (57 bytes -> 76 base64 characters)
+value BASE64_LINE_BYTES (57)
+
+// Buffered writer over an `io.Writer` that batches small writes and tracks total bytes emitted
+class StreamWriter {
+    out: io.Writer
+    buf: ByteBuffer (.new(STREAM_BUF_SIZE))
+    total: uint (0)
+
+    fn write(data: local &[u8]) !Error {
+        if data.length == 0 : return
+        if this.buf.length + data.length > STREAM_BUF_SIZE {
+            this.flush() !>
+            if data.length >= STREAM_BUF_SIZE {
+                write_all_smtp(this.out, data) !>
+                this.total += data.length
+                return
+            }
+        }
+        this.buf.write(data)
+        this.total += data.length
+    }
+
+    fn write_byte(ch: u8) !Error {
+        if this.buf.length >= STREAM_BUF_SIZE : this.flush() !>
+        this.buf.write_byte(ch)
+        this.total++
+    }
+
+    fn flush() !Error {
+        if this.buf.length == 0 : return
+        write_all_smtp(this.out, this.buf) !>
+        this.buf.clear()
+    }
+}
+
+fn write_all_smtp(writer: io.Writer, data: local &[u8]) !Error {
+    io.write_all(writer, data) ! {
+        if E is .timeout : throw .timeout("Writing the message took too long")
+        if E is .cancelled : throw .closed("The operation was cancelled", 0, "")
+        if E is .closed : throw .closed("The output stream is closed", 0, "")
+        throw .connect("Failed to write the message", 0, "")
+    }
+}
 
 // Writes `Name: token token ...`, folding before a token that would run past the line limit.
 // Tokens are joined by one space, which a fold turns into CRLF and a space.
-fn write_folded(out: ByteBuffer, name: String, tokens: Array[String]) {
-    out.write(name)
-    out.write_byte(':')
+fn write_folded(out: StreamWriter, name: String, tokens: Array[String]) !Error {
+    out.write(name) !>
+    out.write_byte(':') !>
     let column = name.length + 1
     each tokens as token {
         // A folded line may not be blank, so empty tokens (from double spaces) stay put
         if token.length > 0 && column + 1 + token.length > LINE_LIMIT && column > 1 {
-            out.write("\r\n ")
+            out.write("\r\n ") !>
             column = 1
         } else {
-            out.write_byte(' ')
+            out.write_byte(' ') !>
             column++
         }
-        out.write(token)
+        out.write(token) !>
         column += token.length
     }
-    out.write("\r\n")
+    out.write("\r\n") !>
 }
 
 // The tokens of free text such as a subject: its words when it is plain printable ASCII,
@@ -71,85 +118,105 @@ fn encoded_words(text: String) Array[String] {
     return words
 }
 
-// Turns every line break, whether CRLF, LF or a lone CR, into CRLF
-fn normalize_newlines(text: String) String {
-    if !text.contains_byte('\n') && !text.contains_byte('\r') : return text
-    let out = ByteBuffer.new(text.length + text.length / 16)
-    let i: uint = 0
-    while i < text.length {
-        let ch = text[i++]
-        if ch == '\r' {
-            if i < text.length && text[i] == '\n' : i++
-            out.write("\r\n")
-        } else if ch == '\n' {
-            out.write("\r\n")
-        } else {
-            out.write_byte(ch)
-        }
-    }
-    return out.to_string()
+// Result of a zero-allocation scan over a text body
+class TextStats {
+    is_7bit: bool
+    is_8bit_safe: bool
+    mostly_8bit: bool
+    ends_with_newline: bool
 }
 
-// Whether text with CRLF line breaks can go as it is: ASCII without NUL, and no line longer
-// than the limit
-fn is_7bit(text: String) bool {
-    let column: uint = 0
-    each text as ch {
-        if ch == 0 || ch > 0x7f : return false
-        if ch == '\n' {
-            column = 0
-            continue
-        }
-        column++
-        if column > MAX_LINE_LENGTH : return false
-    }
-    return true
-}
-
-// Whether text is mostly bytes outside ASCII, which base64 carries in less space than
-// quoted-printable
-fn mostly_8bit(text: String) bool {
+fn analyze_text(text: String) TextStats {
+    let is_7bit = true
+    let is_8bit_safe = true
     let high: uint = 0
-    each text as ch {
-        if ch > 0x7f : high++
-    }
-    return high * 4 > text.length
-}
-
-// Quoted-printable (RFC 2045) of text with CRLF line breaks, in lines of at most 76
-// characters
-fn quoted_printable(text: String) String {
-    let out = ByteBuffer.new(text.length + text.length / 4 + 16)
+    let normalized_len: uint = 0
     let column: uint = 0
     let i: uint = 0
     while i < text.length {
         let ch = text[i]
-        if ch == '\r' && i + 1 < text.length && text[i + 1] == '\n' {
-            out.write("\r\n")
+        if ch == '\r' || ch == '\n' {
+            if ch == '\r' && i + 1 < text.length && text[i + 1] == '\n' : i++
+            normalized_len += 2
             column = 0
-            i += 2
+            i++
             continue
         }
-        let at_line_end = i + 1 >= text.length || (text[i + 1] == '\r' && i + 2 < text.length && text[i + 2] == '\n')
+        if ch == 0 {
+            is_7bit = false
+            is_8bit_safe = false
+        } else if ch > 0x7f {
+            is_7bit = false
+            high++
+        }
+        normalized_len++
+        column++
+        if column > MAX_LINE_LENGTH {
+            is_7bit = false
+            is_8bit_safe = false
+        }
+        i++
+    }
+    let ends_nl = text.length > 0 && (text[text.length - 1] == '\n' || text[text.length - 1] == '\r')
+    return TextStats {
+        is_7bit: is_7bit
+        is_8bit_safe: is_8bit_safe
+        mostly_8bit: high > normalized_len / 4
+        ends_with_newline: ends_nl
+    }
+}
+
+// Streams text normalizing every line break (CRLF, LF, or lone CR) to CRLF without allocating
+fn write_normalized_text(out: StreamWriter, text: String) !Error {
+    let start: uint = 0
+    let i: uint = 0
+    while i < text.length {
+        let ch = text[i]
+        if ch == '\r' || ch == '\n' {
+            if i > start : out.write(text.view(start, i - start)) !>
+            out.write("\r\n") !>
+            if ch == '\r' && i + 1 < text.length && text[i + 1] == '\n' : i++
+            i++
+            start = i
+            continue
+        }
+        i++
+    }
+    if start < text.length : out.write(text.view(start, text.length - start)) !>
+}
+
+// Streams quoted-printable (RFC 2045) directly while normalizing line breaks to CRLF
+fn write_quoted_printable(out: StreamWriter, text: String) !Error {
+    let column: uint = 0
+    let i: uint = 0
+    while i < text.length {
+        let ch = text[i]
+        if ch == '\r' || ch == '\n' {
+            if ch == '\r' && i + 1 < text.length && text[i + 1] == '\n' : i++
+            out.write("\r\n") !>
+            column = 0
+            i++
+            continue
+        }
+        let at_line_end = i + 1 >= text.length || text[i + 1] == '\r' || text[i + 1] == '\n'
         // Spaces at the end of a line would be stripped on the way, so they are escaped there
         let literal = (ch >= 33 && ch <= 126 && ch != '=') || ((ch == ' ' || ch == '\t') && !at_line_end)
         let width: uint = literal ? 1 : 3
         // Room for the `=` of a soft break stays free
         if column + width > 75 {
-            out.write("=\r\n")
+            out.write("=\r\n") !>
             column = 0
         }
         if literal {
-            out.write_byte(ch)
+            out.write_byte(ch) !>
         } else {
-            out.write_byte('=')
-            out.write_byte(hex_upper(ch >> 4))
-            out.write_byte(hex_upper(ch & 0x0f))
+            out.write_byte('=') !>
+            out.write_byte(hex_upper(ch >> 4)) !>
+            out.write_byte(hex_upper(ch & 0x0f)) !>
         }
         column += width
         i++
     }
-    return out.to_string()
 }
 
 fn hex_upper(value: u8) u8 {
@@ -157,17 +224,143 @@ fn hex_upper(value: u8) u8 {
     return 'A' + (value - 10)
 }
 
-// Base64 in lines of 76 characters, each ended by CRLF
-fn write_base64_lines(out: ByteBuffer, data: String) {
-    let encoded = crypto.base64_encode(data)
+// Streams text with CRLF normalization as 76-character base64 lines, zero full-body copies
+fn write_base64_normalized_text(out: StreamWriter, text: String) !Error {
+    let block: [u8 x 57] = @undefined
+    let line: [u8 x 78] = @undefined
+    let filled: uint = 0
+    let emitted = false
+    let i: uint = 0
+    while i < text.length {
+        let ch = text[i]
+        if ch == '\r' || ch == '\n' {
+            if ch == '\r' && i + 1 < text.length && text[i + 1] == '\n' : i++
+            block[filled++] = '\r'
+            if filled == BASE64_LINE_BYTES {
+                let n = crypto.base64_encode_in(&block, &line)
+                line[n] = '\r'
+                line[n + 1] = '\n'
+                out.write(&line[0 .. n + 2]) !>
+                filled = 0
+                emitted = true
+            }
+            block[filled++] = '\n'
+            if filled == BASE64_LINE_BYTES {
+                let n = crypto.base64_encode_in(&block, &line)
+                line[n] = '\r'
+                line[n + 1] = '\n'
+                out.write(&line[0 .. n + 2]) !>
+                filled = 0
+                emitted = true
+            }
+            i++
+            continue
+        }
+        block[filled++] = ch
+        if filled == BASE64_LINE_BYTES {
+            let n = crypto.base64_encode_in(&block, &line)
+            line[n] = '\r'
+            line[n + 1] = '\n'
+            out.write(&line[0 .. n + 2]) !>
+            filled = 0
+            emitted = true
+        }
+        i++
+    }
+    if filled > 0 {
+        let n = crypto.base64_encode_in(&block[0 .. filled], &line)
+        line[n] = '\r'
+        line[n + 1] = '\n'
+        out.write(&line[0 .. n + 2]) !>
+        emitted = true
+    }
+    if !emitted : out.write("\r\n") !>
+}
+
+// Streams raw bytes as 76-character base64 lines using chunked `base64_encode_in`.
+// Writes CRLF for 0-byte inputs so a following MIME boundary delimiter has its required CRLF.
+fn write_base64_bytes(out: StreamWriter, data: local &[u8]) !Error {
+    if data.length == 0 {
+        out.write("\r\n") !>
+        return
+    }
+    let line: [u8 x 78] = @undefined
     let at: uint = 0
-    while at < encoded.length {
-        let take = encoded.length - at
-        if take > 76 : take = 76
-        out.write(encoded.view(at, take))
-        out.write("\r\n")
+    while at < data.length {
+        let take = data.length - at
+        if take > BASE64_LINE_BYTES : take = BASE64_LINE_BYTES
+        let n = crypto.base64_encode_in(data.view(at, take), &line)
+        line[n] = '\r'
+        line[n + 1] = '\n'
+        out.write(&line[0 .. n + 2]) !>
         at += take
     }
+}
+
+// Streams bytes from an `io.Reader` directly into 76-character base64 lines without buffering
+// the whole file in memory.
+fn write_base64_reader(out: StreamWriter, reader: io.Reader, path: String) !Error {
+    // 64 * 57 = 3648 bytes: a whole number of 57-byte MIME base64 lines per read
+    let raw: [u8 x 3648] = @undefined
+    let carry: [u8 x 57] = @undefined
+    let line: [u8 x 78] = @undefined
+    let carry_len: uint = 0
+    let emitted = false
+    while true {
+        let count = reader.read(&raw) ! {
+            if E is .closed : break
+            throw .invalid("Cannot read the file '" + path + "'")
+        }
+        if count == 0 : break
+        let pos: uint = 0
+        if carry_len > 0 {
+            let need = BASE64_LINE_BYTES - carry_len
+            let take = count < need ? count : need
+            let j: uint = 0
+            while j < take {
+                carry[carry_len + j] = raw[j]
+                j++
+            }
+            carry_len += take
+            pos += take
+            if carry_len == BASE64_LINE_BYTES {
+                let n = crypto.base64_encode_in(&carry, &line)
+                line[n] = '\r'
+                line[n + 1] = '\n'
+                out.write(&line[0 .. n + 2]) !>
+                carry_len = 0
+                emitted = true
+            }
+        }
+        let raw_view: local &[u8] = &raw
+        while pos + BASE64_LINE_BYTES <= count {
+            let n = crypto.base64_encode_in(raw_view.view(pos, BASE64_LINE_BYTES), &line)
+            line[n] = '\r'
+            line[n + 1] = '\n'
+            out.write(&line[0 .. n + 2]) !>
+            pos += BASE64_LINE_BYTES
+            emitted = true
+        }
+        while pos < count {
+            carry[carry_len++] = raw[pos++]
+        }
+    }
+    if carry_len > 0 {
+        let n = crypto.base64_encode_in(&carry[0 .. carry_len], &line)
+        line[n] = '\r'
+        line[n + 1] = '\n'
+        out.write(&line[0 .. n + 2]) !>
+        emitted = true
+    }
+    if !emitted : out.write("\r\n") !>
+}
+
+// Exact number of bytes `write_base64_bytes` / `write_base64_reader` writes for `raw_len` bytes
+fn base64_lines_wire_size(raw_len: uint) uint {
+    if raw_len == 0 : return 2
+    let lines = (raw_len - 1) / BASE64_LINE_BYTES + 1
+    let encoded = ((raw_len - 1) / 3 + 1) * 4
+    return encoded + lines * 2
 }
 
 // A parameter value as a quoted-string
@@ -179,7 +372,29 @@ fn quote(text: String) String {
         out.write_byte(ch)
     }
     out.write_byte('"')
-    return out.to_string()
+    return out.into_string()
+}
+
+// ASCII fallback filename for RFC 6266 `filename="..."` alongside RFC 2231 `filename*=`
+fn ascii_fallback_filename(name: String) String {
+    let out = ByteBuffer.new(name.length < 60 ? name.length : 60)
+    let i: uint = 0
+    while i < name.length && out.length < 60 {
+        let ch = name[i]
+        if ch >= 0x20 && ch <= 0x7e {
+            out.write_byte(ch)
+            i++
+        } else if ch >= 0x80 {
+            out.write_byte('_')
+            i++
+            while i < name.length && (name[i] & 0xc0) == 0x80 : i++
+        } else {
+            out.write_byte('_')
+            i++
+        }
+    }
+    if out.length == 0 : return "attachment"
+    return out.into_string()
 }
 
 // RFC 2231 extended parameter value: utf-8'' followed by the percent-encoded bytes
@@ -196,7 +411,39 @@ fn rfc2231_value(text: String) String {
             out.write_byte(hex_upper(ch & 0x0f))
         }
     }
-    return out.to_string()
+    return out.into_string()
+}
+
+// Formats an RFC 2231 extended parameter, splitting into `param*0*=...; param*1*=...`
+// continuations when needed so every folded line stays within `LINE_LIMIT`.
+fn rfc2231_tokens(param_name: String, text: String) Array[String] {
+    let encoded = rfc2231_value(text)
+    if param_name.length + 2 + encoded.length <= LINE_LIMIT - 2 {
+        return .{ param_name + "*=" + encoded }
+    }
+    let tokens = Array[String]{}
+    let pos: uint = 0
+    let index: uint = 0
+    while pos < encoded.length {
+        let prefix = param_name + "*" + index + "*="
+        // Reserve 1 byte for leading space on a folded line and 1 for a possible trailing ';'
+        let budget = LINE_LIMIT - 2 - prefix.length
+        if budget < 12 : budget = 12
+        let end = pos + budget
+        if end >= encoded.length {
+            end = encoded.length
+        } else {
+            // Never split a `%XX` escape sequence across continuation segments
+            if encoded[end - 1] == '%' : end -= 1
+            else if end >= pos + 2 && encoded[end - 2] == '%' : end -= 2
+        }
+        let seg = prefix + encoded.range(pos, end - pos)
+        if end < encoded.length : seg += ";"
+        tokens.append(seg)
+        pos = end
+        index++
+    }
+    return tokens
 }
 
 // Random text for boundaries and message ids
@@ -206,4 +453,11 @@ fn random_hex(bytes: uint) String {
 
 fn has_line_break(text: String) bool {
     return text.contains_byte('\r') || text.contains_byte('\n')
+}
+
+fn has_non_ascii(data: local &[u8]) bool {
+    each data as ch {
+        if ch > 0x7f : return true
+    }
+    return false
 }

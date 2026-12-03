@@ -1,3 +1,5 @@
+use valk.net
+use valk.sync
 use valk.url
 
 /// How the connection is protected with TLS.
@@ -17,12 +19,18 @@ use valk.url
 
 /// How to log in.
 + enum AuthMethod {
-    /// The first of `PLAIN` and `LOGIN` that the server offers.
+    /// The first of `PLAIN`, `LOGIN` and `CRAM-MD5` that the server offers.
     auto
     /// `AUTH PLAIN`, whether the server announces it or not.
     plain
     /// `AUTH LOGIN`, whether the server announces it or not.
     login
+    /// `AUTH CRAM-MD5` (RFC 2195), hashing the server's challenge with HMAC-MD5.
+    cram_md5
+    /// `AUTH XOAUTH2` (Google / Microsoft OAuth 2.0 SASL); uses `password` as the bearer access token.
+    xoauth2
+    /// `AUTH OAUTHBEARER` (RFC 7628); uses `password` as the bearer access token.
+    oauthbearer
 }
 
 /// TLS settings for a connection.
@@ -32,12 +40,19 @@ use valk.url
 /// certificate needs its certificate in `ca_file`, or `verify: false` to check nothing, which
 /// leaves the connection open to a machine in the middle.
 ///
-/// The certificate is checked against the host that was connected to. A server that wants to
-/// know the client by its certificate, such as a relay that trusts client certificates, gets
-/// the one in `certificate_file`.
+/// The certificate is checked against the host that was connected to (or `server_name`, when
+/// set). A server that wants to know the client by its certificate, such as a relay that trusts
+/// client certificates, gets the one in `certificate_file`.
 + class TlsOptions {
     /// Whether the certificate of the server is checked.
     + verify: bool (true)
+    /// Overrides the SNI server name and certificate hostname check, useful when connecting
+    /// through an IP address, SSH tunnel or proxy. Null uses `Config.host`.
+    + server_name: ?String (null)
+    /// Lowest TLS protocol version accepted. Null uses OpenSSL's default.
+    + min_version: ?net.TlsVersion (null)
+    /// Highest TLS protocol version accepted. Null uses OpenSSL's default.
+    + max_version: ?net.TlsVersion (null)
     /// A PEM file with more certificate authorities to trust.
     + ca_file: ?String (null)
     /// A directory of more certificate authorities to trust.
@@ -65,7 +80,7 @@ use valk.url
     + security: Security (Security.starttls)
     /// The user name to log in with, or "" to send without logging in.
     + username: String ("")
-    /// The password to log in with.
+    /// The password or OAuth2 access token to log in with.
     + password: String ("")
     /// The login mechanism.
     + auth: AuthMethod (AuthMethod.auto)
@@ -77,6 +92,15 @@ use valk.url
     + helo_name: String ("")
     /// How long connecting may take, and how long any one reply may take, in milliseconds.
     + timeout_ms: uint (30000)
+    /// Optional local IP address to bind the outgoing TCP socket to. Null lets the OS choose.
+    + local_host: ?String (null)
+    /// Optional cancellation token applied to the connection's I/O operations.
+    + cancel: ?sync.CancelToken (null)
+    /// Whether to use RFC 2920 command pipelining when the server advertises `PIPELINING`.
+    + pipelining: bool (true)
+    /// Optional debug log callback receiving each protocol line (`C: ...` / `S: ...`) with
+    /// credentials redacted. When set, replaces stdout `println` output.
+    + on_debug: ?fn(String)() (null)
     /// TLS settings, used by every security mode but `plain`.
     + tls: TlsOptions (TlsOptions {})
 
@@ -94,8 +118,10 @@ use valk.url
 /// `smtps://` is TLS from the first byte and `smtp://` switches to TLS with `STARTTLS`, which
 /// the server has to offer. The URL may carry the credentials:
 /// `smtp://user%40example.com:secret@smtp.example.com:587`. The query string can set
-/// `security` (`plain`, `starttls`, `starttls_optional` or `tls`), `verify=false`,
-/// `auth` (`plain` or `login`), `helo_name` and `allow_insecure_auth=true`.
+/// `security` (`plain`, `starttls`, `starttls_optional` or `tls`), `verify` (`true`/`false`/`1`/`0`),
+/// `auth` (`auto`, `plain`, `login`, `cram_md5`, `xoauth2` or `oauthbearer`), `helo_name`,
+/// `allow_insecure_auth` (`true`/`false`/`1`/`0`), `timeout_ms`, `server_name`, `ca_file`,
+/// and `pipelining` (`true`/`false`/`1`/`0`).
 ///
 /// ```valk
 /// let config = smtp.config_from_url("smtp://localhost:1025?security=plain") ! panic("%{E.message}")
@@ -107,7 +133,9 @@ use valk.url
     else if parts.scheme != "smtp" {
         throw .invalid("'" + parts.scheme + "' is not an smtp:// or smtps:// URL")
     }
-    if parts.host.length > 0 : config.host = parts.host.trim("[").trim("]")
+    let host = parts.host.trim("[").trim("]")
+    if host.length == 0 : throw .invalid("The SMTP URL has no host")
+    config.host = host
     let port = parts.port
     if isset(port) {
         if port > 65535 : throw .invalid("The port in the URL is out of range")
@@ -128,19 +156,38 @@ use valk.url
             else if value == "tls" : config.security = Security.tls
             else : throw .invalid("'" + value + "' is not a security mode")
         } else if key == "verify" {
-            config.tls.verify = value != "false" && value != "0"
+            config.tls.verify = parse_url_bool(key, value) !>
         } else if key == "auth" {
             if value == "plain" : config.auth = AuthMethod.plain
             else if value == "login" : config.auth = AuthMethod.login
             else if value == "auto" : config.auth = AuthMethod.auto
+            else if value == "cram_md5" || value == "cram-md5" : config.auth = AuthMethod.cram_md5
+            else if value == "xoauth2" : config.auth = AuthMethod.xoauth2
+            else if value == "oauthbearer" : config.auth = AuthMethod.oauthbearer
             else : throw .invalid("'" + value + "' is not a login mechanism")
         } else if key == "helo_name" {
             config.helo_name = value
         } else if key == "allow_insecure_auth" {
-            config.allow_insecure_auth = value == "true" || value == "1"
+            config.allow_insecure_auth = parse_url_bool(key, value) !>
+        } else if key == "timeout_ms" {
+            config.timeout_ms = value.to_uint() ! throw .invalid("'" + value + "' is not a valid timeout_ms")
+        } else if key == "server_name" {
+            if value.length == 0 : throw .invalid("'server_name' in the URL cannot be empty")
+            config.tls.server_name = value
+        } else if key == "ca_file" {
+            if value.length == 0 : throw .invalid("'ca_file' in the URL cannot be empty")
+            config.tls.ca_file = value
+        } else if key == "pipelining" {
+            config.pipelining = parse_url_bool(key, value) !>
         } else {
             throw .invalid("'" + key + "' is not a setting of an SMTP URL")
         }
     }
     return config
+}
+
+fn parse_url_bool(key: String, value: String) bool !Error {
+    if value == "true" || value == "1" : return true
+    if value == "false" || value == "0" : return false
+    throw .invalid("'" + value + "' is not a boolean for '" + key + "' (expected true, false, 1 or 0)")
 }

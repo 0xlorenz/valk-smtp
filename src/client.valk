@@ -1,5 +1,7 @@
-use valk.net
 use valk.crypto
+use valk.fs
+use valk.io
+use valk.net
 
 // Bytes asked from the socket per read
 value RECV_CHUNK (16384)
@@ -7,6 +9,12 @@ value RECV_CHUNK (16384)
 value MAX_REPLY_LINE (65536)
 // Most lines one reply may have
 value MAX_REPLY_LINES (1000)
+// Fixed buffer size for streaming dot-stuffing writes
+value DATA_CHUNK (16384)
+// Maximum RCPT TO commands sent in a single pipelined batch (RFC 2920 deadlock avoidance)
+value PIPELINE_BATCH (100)
+// RFC 5321 maximum command line length including CRLF
+value MAX_COMMAND_LINE (512)
 
 /// Opens a connection described by a `Config`: greets the server, switches to TLS as
 /// `security` says, and logs in when `username` is set.
@@ -19,19 +27,23 @@ value MAX_REPLY_LINES (1000)
 /// }) ! panic("%{E.message}")
 /// ```
 + fn connect_with(config: Config) Client !Error {
-    if has_line_break(config.helo_name) || config.helo_name.contains_byte(' ') {
-        throw .invalid("'" + config.helo_name + "' is not a name to introduce the client with")
+    check_helo_name(config.helo_name) !>
+    let cancel = config.cancel
+    if isset(cancel) && cancel.is_cancelled() {
+        throw .closed("The operation was cancelled", 0, "")
     }
     let port = config.port_or_default()
-    let sock = net.tcp_client(config.host, port, config.timeout_ms) ! {
+    let sock = net.tcp_client(config.host, port, config.timeout_ms, config.local_host) ! {
         match E {
             .io(.timeout) => throw .timeout("Connecting to %{config.host}:%{port} took too long")
+            .io(.cancelled) => throw .closed("The operation was cancelled", 0, "")
             default => throw .connect("Failed to connect to %{config.host}:%{port}", 0, "")
         }
     }
     sock.set_timeouts(config.timeout_ms, config.timeout_ms)
+    if isset(cancel) : sock.set_cancel(cancel)
 
-    let client = Client { con: sock, config: config }
+    let client = Client { con: sock, config: config, on_debug: config.on_debug }
     client.open() ! {
         client.drop()
         throw E
@@ -106,11 +118,15 @@ class Reply {
     ~ authenticated: bool (false)
     /// Whether `close` was called, or the connection broke.
     ~ closed: bool (false)
-    /// Prints every line sent and received when true; credentials are left out.
+    /// Prints every line sent and received to stdout when true (unless `on_debug` is set);
+    /// credentials are left out.
     + debug: bool (false)
+    /// Optional debug log callback receiving each protocol line (`C: ...` / `S: ...`) with
+    /// credentials redacted. When set, replaces stdout `println` output.
+    + on_debug: ?fn(String)() (null)
     data_in: ByteBuffer (.new())
     read_offset: uint (0) // Start of the unread bytes in data_in
-    started: bool (false) // Whether a mail transaction was started, so the next one resets first
+    started: bool (false) // Whether an aborted/in-progress mail transaction needs RSET before the next one
 
     // Greeting, EHLO, STARTTLS and login
     fn open() !Error {
@@ -151,6 +167,12 @@ class Reply {
         let tls = config.tls
         let ssl = net.Ssl.new()
         ssl.set_verify(tls.verify)
+        let server_name = tls.server_name
+        if isset(server_name) : ssl.set_host(server_name) ! throw .tls("Cannot set TLS server name '" + server_name + "'", 0, "")
+        let min_ver = tls.min_version
+        if isset(min_ver) : ssl.set_min_version(min_ver) ! throw .tls("Cannot set minimum TLS version", 0, "")
+        let max_ver = tls.max_version
+        if isset(max_ver) : ssl.set_max_version(max_ver) ! throw .tls("Cannot set maximum TLS version", 0, "")
         let ca_file = tls.ca_file
         if isset(ca_file) : ssl.set_ca_cert(ca_file) ! throw .tls("Cannot read the CA file '" + ca_file + "'", 0, "")
         let ca_dir = tls.ca_dir
@@ -165,6 +187,7 @@ class Reply {
         this.con.ssl_connect(ssl, config.timeout_ms) ! {
             match E {
                 .io(.timeout) => throw .timeout("The TLS handshake took too long")
+                .io(.cancelled) => throw .closed("The operation was cancelled", 0, "")
                 default => throw .tls("The TLS handshake failed: " + ssl.get_error_message(), 0, "")
             }
         }
@@ -217,17 +240,69 @@ class Reply {
             let mechanisms = offered.upper().split(" ")
             if mechanisms.contains("PLAIN") : method = AuthMethod.plain
             else if mechanisms.contains("LOGIN") : method = AuthMethod.login
-            else : throw .auth("The server offers to log in with " + offered + ", and this client speaks PLAIN and LOGIN", 0, "")
+            else if mechanisms.contains("CRAM-MD5") : method = AuthMethod.cram_md5
+            else : throw .auth("The server offers to log in with " + offered + ", and this client automatically negotiates PLAIN, LOGIN and CRAM-MD5", 0, "")
         }
 
         let reply = Reply { code: 0, lines: .{} }
         if method == AuthMethod.plain {
+            if config.username.contains_byte(0) || config.password.contains_byte(0) {
+                throw .invalid("Username and password cannot contain NUL bytes for AUTH PLAIN")
+            }
             let token = crypto.base64_encode("\x00" + config.username + "\x00" + config.password)
-            reply = this.command("AUTH PLAIN " + token, "AUTH PLAIN <credentials>") !>
-        } else {
+            if 11 + token.length + 2 <= MAX_COMMAND_LINE {
+                reply = this.command("AUTH PLAIN " + token, "AUTH PLAIN <credentials>") !>
+            } else {
+                reply = this.command("AUTH PLAIN") !>
+                if reply.code == 334 : reply = this.command(token, "<credentials>") !>
+            }
+        } else if method == AuthMethod.login {
             reply = this.command("AUTH LOGIN") !>
             if reply.code == 334 : reply = this.command(crypto.base64_encode(config.username), "<username>") !>
             if reply.code == 334 : reply = this.command(crypto.base64_encode(config.password), "<password>") !>
+        } else if method == AuthMethod.cram_md5 {
+            reply = this.command("AUTH CRAM-MD5") !>
+            if reply.code == 334 {
+                let raw_challenge = reply.lines.get(0) !? ""
+                let challenge = crypto.base64_decode(raw_challenge) ! {
+                    this.drop()
+                    throw .protocol("The server sent an invalid CRAM-MD5 challenge", reply.code, reply.text())
+                }
+                let digest = crypto.Hmac.sign_hex(challenge, .md5, config.password)
+                let response = crypto.base64_encode(config.username + " " + digest)
+                reply = this.command(response, "<cram-md5 response>") !>
+            }
+        } else if method == AuthMethod.xoauth2 {
+            check_oauth_field(config.username, "username") !>
+            check_oauth_field(config.password, "access token") !>
+            let token = crypto.base64_encode("user=" + config.username + "\x01auth=Bearer " + config.password + "\x01\x01")
+            if 13 + token.length + 2 <= MAX_COMMAND_LINE {
+                reply = this.command("AUTH XOAUTH2 " + token, "AUTH XOAUTH2 <credentials>") !>
+            } else {
+                reply = this.command("AUTH XOAUTH2") !>
+                if reply.code == 334 : reply = this.command(token, "<credentials>") !>
+            }
+            if reply.code == 334 {
+                // Acknowledge XOAUTH2 error challenge to receive the final 535 reply
+                reply = this.command("", "<xoauth2 error ack>") !>
+            }
+        } else if method == AuthMethod.oauthbearer {
+            check_oauth_field(config.username, "username") !>
+            check_oauth_field(config.password, "access token") !>
+            let host = config.tls.server_name ?? config.host
+            let port = config.port_or_default()
+            let payload = "n,a=" + gs2_escape(config.username) + ",\x01host=" + host + "\x01port=" + port + "\x01auth=Bearer " + config.password + "\x01\x01"
+            let token = crypto.base64_encode(payload)
+            if 17 + token.length + 2 <= MAX_COMMAND_LINE {
+                reply = this.command("AUTH OAUTHBEARER " + token, "AUTH OAUTHBEARER <credentials>") !>
+            } else {
+                reply = this.command("AUTH OAUTHBEARER") !>
+                if reply.code == 334 : reply = this.command(token, "<credentials>") !>
+            }
+            if reply.code == 334 {
+                // RFC 7628 Section 3.2: acknowledge error challenge with base64(%x01) = "AQ=="
+                reply = this.command("AQ==", "<oauthbearer error ack>") !>
+            }
         }
         if reply.code != 235 {
             throw .auth("The server did not accept the login: " + reply.text(), reply.code, reply.text())
@@ -238,43 +313,183 @@ class Reply {
     /// Sends a message and returns what the server answered to it, which often names the id it
     /// was queued under.
     ///
-    /// The message goes to everyone in `to`, `cc` and `bcc`. When the server refuses one of
-    /// them, nothing is sent and `recipient` is thrown, naming that address.
+    /// The message goes to everyone in `to`, `cc` and `bcc`. Uses `message.envelope_from` as
+    /// `MAIL FROM` when set, otherwise `message.from`. When the server refuses one recipient,
+    /// nothing is sent and `recipient` is thrown, naming that address.
     + fn send(message: Message) String !Error {
-        let data = message.render() !>
-        let from = parse_address(message.from) !>
-        return this.send_raw(from.email, message.recipients() !>, data) !>
+        let envelope_from = message.envelope_from.length > 0 ? message.envelope_from : message.from
+        let recipients = message.recipients() !>
+        return this.send_with_envelope(envelope_from, recipients, message) !>
+    }
+
+    /// Sends `message` using an explicit SMTP envelope (`envelope_from` and `recipients`)
+    /// without altering the message's `From`, `To` or `Cc` headers.
+    ///
+    /// Pass `""` or `"<>"` as `envelope_from` for an RFC 5321 null reverse-path (`MAIL FROM:<>`).
+    + fn send_with_envelope(envelope_from: String, recipients: Array[String], message: Message) String !Error {
+        if this.closed : throw .closed("The connection is closed", 0, "")
+        let allow_utf8 = message.smtputf8 || this.extensions.has("SMTPUTF8")
+        let sender_email, sender_utf8 = parse_envelope_from(envelope_from, allow_utf8) !>
+        if recipients.length == 0 : throw .invalid("The message has no recipients")
+        let addresses = Array[String]{}
+        let use_smtputf8 = sender_utf8
+        each recipients as recipient {
+            let parsed = parse_address(recipient, allow_utf8) !>
+            if has_non_ascii(parsed.email) : use_smtputf8 = true
+            addresses.append(parsed.email)
+        }
+        if message.smtputf8 {
+            if has_non_ascii(message.from) : use_smtputf8 = true
+        }
+        if use_smtputf8 && !this.extensions.has("SMTPUTF8") {
+            throw .invalid("The server does not advertise SMTPUTF8 for non-ASCII addresses")
+        }
+
+        if !message.has_streaming_attachments() {
+            let buf = ByteBuffer.new(1024 + message.text.length + message.html.length)
+            message.render_into(buf) !>
+            let use_8bit = has_non_ascii(buf)
+            return this.send_bytes_validated(sender_email, addresses, buf, use_8bit, use_smtputf8) !>
+        }
+
+        // Stream directly from disk -> MIME -> dot-stuffing -> socket in O(1) memory.
+        // Pre-check SIZE limit against disk file sizes before starting the mail transaction.
+        let size_limit: uint = 0
+        if this.extensions.has("SIZE") {
+            size_limit = (this.extensions.get("SIZE") !? "").to_uint() !? 0
+        }
+        if size_limit > 0 {
+            let min_size: uint = message.text.length + message.html.length
+            each message.attachments as att {
+                if att.file_path.length > 0 && att.data.length == 0 {
+                    let fsize = fs.size(att.file_path) ! throw .invalid("Cannot read the file '" + att.file_path + "'")
+                    min_size += base64_lines_wire_size(fsize)
+                } else {
+                    min_size += base64_lines_wire_size(att.data.length)
+                }
+                if min_size > size_limit {
+                    throw .rejected("The message is at least %{min_size} bytes and the server accepts at most %{size_limit}", 0, "")
+                }
+            }
+        }
+        let use_8bit = message.allow_8bit && (has_non_ascii(message.text) || has_non_ascii(message.html))
+        message.validate() !>
+        this.send_envelope(sender_email, addresses, 0, use_8bit, use_smtputf8) !>
+        let dot_writer = DotStuffingWriter { client: this }
+        message.render_into(dot_writer) ! {
+            // Once DATA 354 has been accepted, a failure mid-stream cannot abort cleanly
+            this.drop()
+            throw E
+        }
+        dot_writer.finish() !>
+        this.log_debug("C: <%{dot_writer.bytes_sent} bytes of message>")
+        return this.finish_data() !>
     }
 
     /// Sends a message that is already rendered, with an envelope of its own: `from` is where
-    /// bounces go, and `recipients` is who receives it, whatever the headers in `data` say.
+    /// bounces go (pass `""` or `"<>"` for the RFC 5321 null reverse-path `MAIL FROM:<>`), and
+    /// `recipients` is who receives it, whatever the headers in `data` say.
     ///
     /// Line breaks in `data` are sent as CRLF, and lines that start with a dot are escaped.
     + fn send_raw(from: String, recipients: Array[String], data: String) String !Error {
+        return this.send_raw_bytes(from, recipients, data) !>
+    }
+
+    /// Zero-copy counterpart of `send_raw` accepting a byte slice `local &[u8]` and streaming
+    /// directly onto the socket through a fixed-size dot-stuffing buffer without copying `data`.
+    ///
+    /// Pass `""` or `"<>"` as `from` for an RFC 5321 null reverse-path (`MAIL FROM:<>`).
+    + fn send_raw_bytes(from: String, recipients: Array[String], data: local &[u8]) String !Error {
         if this.closed : throw .closed("The connection is closed", 0, "")
-        let sender = parse_address(from) !>
+        let allow_utf8 = this.extensions.has("SMTPUTF8")
+        let sender_email, sender_utf8 = parse_envelope_from(from, allow_utf8) !>
         if recipients.length == 0 : throw .invalid("The message has no recipients")
         let addresses = Array[String]{}
-        each recipients as recipient : addresses.append((parse_address(recipient) !>).email)
+        let use_smtputf8 = sender_utf8
+        each recipients as recipient {
+            let parsed = parse_address(recipient, allow_utf8) !>
+            if has_non_ascii(parsed.email) : use_smtputf8 = true
+            addresses.append(parsed.email)
+        }
+        let use_8bit = has_non_ascii(data)
+        return this.send_bytes_validated(sender_email, addresses, data, use_8bit, use_smtputf8) !>
+    }
 
-        // The server keeps no state from an earlier message; RSET makes sure of that
+    /// Streams a rendered message from `reader` directly onto the socket through a fixed-size
+    /// dot-stuffing buffer without loading the message into memory.
+    ///
+    /// Pass `size > 0` when the wire size is known so the server's `SIZE` limit is checked and
+    /// advertised on `MAIL FROM`; pass `0` when unknown. Pass `""` or `"<>"` as `from` for a
+    /// null reverse-path (`MAIL FROM:<>`).
+    + fn send_stream(from: String, recipients: Array[String], reader: io.Reader, size: uint (0)) String !Error {
+        if this.closed : throw .closed("The connection is closed", 0, "")
+        let allow_utf8 = this.extensions.has("SMTPUTF8")
+        let sender_email, sender_utf8 = parse_envelope_from(from, allow_utf8) !>
+        if recipients.length == 0 : throw .invalid("The message has no recipients")
+        let addresses = Array[String]{}
+        let use_smtputf8 = sender_utf8
+        each recipients as recipient {
+            let parsed = parse_address(recipient, allow_utf8) !>
+            if has_non_ascii(parsed.email) : use_smtputf8 = true
+            addresses.append(parsed.email)
+        }
+
+        this.send_envelope(sender_email, addresses, size, false, use_smtputf8) !>
+        let dot_writer = DotStuffingWriter { client: this }
+        let chunk: [u8 x 16384] = @undefined
+        while true {
+            let count = reader.read(&chunk) ! {
+                if E is .closed : break
+                this.drop()
+                throw .connect("Failed to read message stream", 0, "")
+            }
+            if count == 0 : break
+            dot_writer.feed(&chunk[0 .. count]) !>
+        }
+        dot_writer.finish() !>
+        this.log_debug("C: <%{dot_writer.bytes_sent} bytes of message>")
+        return this.finish_data() !>
+    }
+
+    fn send_bytes_validated(sender_email: String, addresses: Array[String], data: local &[u8], use_8bit: bool, use_smtputf8: bool) String !Error {
+        let wire_size = stuffed_size(data)
+        this.send_envelope(sender_email, addresses, wire_size, use_8bit, use_smtputf8) !>
+        this.log_debug("C: <%{wire_size} bytes of message>")
+        let dot_writer = DotStuffingWriter { client: this }
+        dot_writer.feed(data) !>
+        dot_writer.finish() !>
+        return this.finish_data() !>
+    }
+
+    // Performs [optional RSET], MAIL FROM, RCPT TO..., and DATA (pipelined per RFC 2920 when
+    // the server advertises PIPELINING and config.pipelining is enabled).
+    fn send_envelope(sender_email: String, addresses: Array[String], wire_size: uint, use_8bit: bool, use_smtputf8: bool) !Error {
+        let mail = "MAIL FROM:<" + sender_email + ">"
+        if this.extensions.has("SIZE") {
+            let limit = (this.extensions.get("SIZE") !? "").to_uint() !? 0
+            if limit > 0 && wire_size > limit {
+                throw .rejected("The message is %{wire_size} bytes and the server accepts at most %{limit}", 0, "")
+            }
+            if wire_size > 0 : mail += " SIZE=" + wire_size
+        }
+        if use_8bit && this.extensions.has("8BITMIME") : mail += " BODY=8BITMIME"
+        if use_smtputf8 : mail += " SMTPUTF8"
+
+        if this.config.pipelining && this.extensions.has("PIPELINING") {
+            this.send_envelope_pipelined(sender_email, mail, addresses) !>
+            return
+        }
+
+        // The server keeps no state from an earlier aborted message; RSET makes sure of that
         if this.started {
             let reset = this.command("RSET") !>
             if reset.code != 250 : throw .protocol("The server refused RSET: " + reset.text(), reset.code, reset.text())
-        }
-        let body = stuff_data(data)
-        let mail = "MAIL FROM:<" + sender.email + ">"
-        if this.extensions.has("SIZE") {
-            let limit = (this.extensions.get("SIZE") !? "").to_uint() !? 0
-            if limit > 0 && body.length > limit {
-                throw .rejected("The message is %{body.length} bytes and the server accepts at most %{limit}", 0, "")
-            }
-            mail += " SIZE=" + body.length
+            this.started = false
         }
         this.started = true
         let reply = this.command(mail) !>
         if reply.code != 250 {
-            throw .sender("The server refused the sender <" + sender.email + ">: " + reply.text(), reply.code, reply.text())
+            throw .sender("The server refused the sender <" + sender_email + ">: " + reply.text(), reply.code, reply.text())
         }
         each addresses as address {
             reply = this.command("RCPT TO:<" + address + ">") !>
@@ -286,13 +501,138 @@ class Reply {
         if reply.code != 354 {
             throw .rejected("The server refused to take the message: " + reply.text(), reply.code, reply.text())
         }
-        if this.debug : println("C: <%{body.length} bytes of message>")
-        this.write(body) !>
-        reply = this.read_reply() !>
+    }
+
+    fn send_envelope_pipelined(sender_email: String, mail: String, addresses: Array[String]) !Error {
+        // Pipeline DATA together with MAIL+RCPT when there is only 1 recipient; for multiple
+        // recipients, verify all RCPT replies before sending DATA so a single refused recipient
+        // never triggers partial delivery.
+        let pipeline_data = addresses.length == 1
+        let first_count = addresses.length < PIPELINE_BATCH ? addresses.length : PIPELINE_BATCH
+        let sent_rset = this.started
+
+        let batch = ByteBuffer.new(256 + first_count * 48)
+        if sent_rset {
+            this.log_debug("C: RSET")
+            batch.write("RSET\r\n")
+        }
+        this.log_debug("C: " + mail)
+        batch.write(mail)
+        batch.write("\r\n")
+        let i: uint = 0
+        while i < first_count {
+            let addr = addresses.get(i) !? ""
+            let line = "RCPT TO:<" + addr + ">"
+            this.log_debug("C: " + line)
+            batch.write(line)
+            batch.write("\r\n")
+            i++
+        }
+        if pipeline_data {
+            this.log_debug("C: DATA")
+            batch.write("DATA\r\n")
+        }
+
+        this.started = true
+        this.write(batch) !>
+
+        let first_err: ?Error = null
+        let got_354 = false
+
+        if sent_rset {
+            let r = this.read_reply() !>
+            if r.code == 421 : throw .closed("The server is closing the connection: " + r.text(), r.code, r.text())
+            if r.code != 250 && !isset(first_err) {
+                first_err = .protocol("The server refused RSET: " + r.text(), r.code, r.text())
+            }
+        }
+        let mail_reply = this.read_reply() !>
+        if mail_reply.code == 421 : throw .closed("The server is closing the connection: " + mail_reply.text(), mail_reply.code, mail_reply.text())
+        if mail_reply.code != 250 && !isset(first_err) {
+            first_err = .sender("The server refused the sender <" + sender_email + ">: " + mail_reply.text(), mail_reply.code, mail_reply.text())
+        }
+        i = 0
+        while i < first_count {
+            let addr = addresses.get(i) !? ""
+            let r = this.read_reply() !>
+            if r.code == 421 : throw .closed("The server is closing the connection: " + r.text(), r.code, r.text())
+            if r.code != 250 && r.code != 251 && !isset(first_err) {
+                first_err = .recipient("The server refused the recipient <" + addr + ">: " + r.text(), r.code, r.text(), addr)
+            }
+            i++
+        }
+        if pipeline_data {
+            let data_reply = this.read_reply() !>
+            if data_reply.code == 421 : throw .closed("The server is closing the connection: " + data_reply.text(), data_reply.code, data_reply.text())
+            if data_reply.code == 354 {
+                got_354 = true
+            } else if !isset(first_err) {
+                first_err = .rejected("The server refused to take the message: " + data_reply.text(), data_reply.code, data_reply.text())
+            }
+        }
+        if isset(first_err) {
+            if got_354 : this.drop()
+            throw first_err
+        }
+
+        // Send any remaining recipients in bounded pipelined batches
+        let offset = first_count
+        while offset < addresses.length {
+            let count = addresses.length - offset
+            if count > PIPELINE_BATCH : count = PIPELINE_BATCH
+            let more = ByteBuffer.new(count * 48)
+            let j: uint = 0
+            while j < count {
+                let addr = addresses.get(offset + j) !? ""
+                let line = "RCPT TO:<" + addr + ">"
+                this.log_debug("C: " + line)
+                more.write(line)
+                more.write("\r\n")
+                j++
+            }
+            this.write(more) !>
+            j = 0
+            while j < count {
+                let addr = addresses.get(offset + j) !? ""
+                let r = this.read_reply() !>
+                if r.code == 421 : throw .closed("The server is closing the connection: " + r.text(), r.code, r.text())
+                if r.code != 250 && r.code != 251 && !isset(first_err) {
+                    first_err = .recipient("The server refused the recipient <" + addr + ">: " + r.text(), r.code, r.text(), addr)
+                }
+                j++
+            }
+            if isset(first_err) : throw first_err
+            offset += count
+        }
+
+        if !pipeline_data {
+            let reply = this.command("DATA") !>
+            if reply.code != 354 {
+                throw .rejected("The server refused to take the message: " + reply.text(), reply.code, reply.text())
+            }
+        }
+    }
+
+    fn finish_data() String !Error {
+        let reply = this.read_reply() !>
+        // Per RFC 5321 Section 4.1.1.4, completion of DATA clears the transaction buffers
+        this.started = false
+        if reply.code == 421 {
+            throw .closed("The server is closing the connection: " + reply.text(), reply.code, reply.text())
+        }
         if reply.code != 250 {
             throw .rejected("The server refused the message: " + reply.text(), reply.code, reply.text())
         }
         return reply.text()
+    }
+
+    /// Sends `RSET` to clear any pending mail transaction on the server.
+    + fn reset() !Error {
+        let reply = this.command("RSET") !>
+        if reply.code != 250 {
+            throw .protocol("The server refused RSET: " + reply.text(), reply.code, reply.text())
+        }
+        this.started = false
     }
 
     /// Sends `NOOP` and returns whether the server answered, to check that the connection is
@@ -327,6 +667,12 @@ class Reply {
         this.con.close() _
     }
 
+    fn log_debug(line: String) {
+        let cb = this.on_debug
+        if isset(cb) : cb(line)
+        else if this.debug : println(line)
+    }
+
     //
     // Sending and receiving
     //
@@ -334,7 +680,7 @@ class Reply {
     // Sends one command line and reads the reply. `shown` replaces the line in debug output.
     fn command(line: String, shown: String ("")) Reply !Error {
         if this.closed : throw .closed("The connection is closed", 0, "")
-        if this.debug : println("C: " + (shown.length > 0 ? shown : line))
+        this.log_debug("C: " + (shown.length > 0 ? shown : line))
         this.write(line + "\r\n") !>
         let reply = this.read_reply() !>
         if reply.code == 421 {
@@ -347,6 +693,7 @@ class Reply {
         this.con.write(data) ! {
             this.drop()
             if E is .timeout : throw .timeout("Sending to the server took too long")
+            if E is .cancelled : throw .closed("The operation was cancelled", 0, "")
             if E is .closed : throw .closed("The server closed the connection", 0, "")
             throw .connect("Failed to send to the server", 0, "")
         }
@@ -358,19 +705,24 @@ class Reply {
         let code: uint = 0
         while true {
             let line = this.read_line() !>
-            if this.debug : println("S: " + line)
+            this.log_debug("S: " + line)
             let valid = line.length >= 3 && is_digit(line[0]) && is_digit(line[1]) && is_digit(line[2])
             if !valid || (line.length > 3 && line[3] != ' ' && line[3] != '-') {
+                this.drop()
                 throw .protocol("The server sent '" + line + "' where a reply belongs", 0, "")
             }
             let line_code = ((line[0] - '0').to(uint) * 100) + ((line[1] - '0').to(uint) * 10) + (line[2] - '0').to(uint)
             if lines.length > 0 && line_code != code {
+                this.drop()
                 throw .protocol("The server changed the reply code in the middle of a reply", 0, "")
             }
             code = line_code
             lines.append(line.length > 4 ? line.range(4, line.length - 4) : "")
             if line.length <= 3 || line[3] == ' ' : break
-            if lines.length >= MAX_REPLY_LINES : throw .protocol("The server sent a reply of more than %{MAX_REPLY_LINES} lines", 0, "")
+            if lines.length >= MAX_REPLY_LINES {
+                this.drop()
+                throw .protocol("The server sent a reply of more than %{MAX_REPLY_LINES} lines", 0, "")
+            }
         }
         // 421: the server is shutting down and closes the connection
         if code == 421 : this.drop()
@@ -385,12 +737,19 @@ class Reply {
             let start = this.read_offset
             let found = buf.index_of('\n', start + searched) ! {
                 searched = buf.length - start
-                if searched > MAX_REPLY_LINE : throw .protocol("The server sent a line longer than %{MAX_REPLY_LINE} bytes", 0, "")
+                if searched > MAX_REPLY_LINE + 1 {
+                    this.drop()
+                    throw .protocol("The server sent a line longer than %{MAX_REPLY_LINE} bytes", 0, "")
+                }
                 this.fill() !>
                 continue
             }
             let length = found - start
             if length > 0 && buf.get(found - 1) == '\r' : length--
+            if length > MAX_REPLY_LINE {
+                this.drop()
+                throw .protocol("The server sent a line longer than %{MAX_REPLY_LINE} bytes", 0, "")
+            }
             this.read_offset = found + 1
             return buf.range(start, length)
         }
@@ -409,36 +768,168 @@ class Reply {
         let count = this.con.read(spare) ! {
             this.drop()
             if E is .timeout : throw .timeout("The server did not answer in time")
+            if E is .cancelled : throw .closed("The operation was cancelled", 0, "")
             if E is .closed : throw .closed("The server closed the connection", 0, "")
             throw .connect("Failed to read from the server", 0, "")
+        }
+        if count == 0 {
+            this.drop()
+            throw .closed("The server closed the connection", 0, "")
         }
         buf.skip(count)
     }
 }
 
-fn is_digit(ch: u8) bool {
-    return ch >= '0' && ch <= '9'
+// Fixed-buffer streaming writer that normalizes CRLF, doubles leading dots on lines, and writes
+// the terminating `.\r\n` directly onto a `Client` without allocating a full-message copy.
+class DotStuffingWriter is io.Writer {
+    client: Client
+    buf: ByteBuffer (.new(DATA_CHUNK))
+    line_start: bool (true)
+    prev_cr: bool (false)
+    bytes_sent: uint (0)
+
+    + fn write(data: local &[u8]) uint !io.IoError {
+        this.feed(data) ! {
+            if E is .timeout : throw .timeout
+            if E is .closed : throw .closed
+            throw .write
+        }
+        return data.length
+    }
+
+    fn feed(data: local &[u8]) !Error {
+        let i: uint = 0
+        let len = data.length
+        while i < len {
+            let ch = data[i]
+            if this.prev_cr {
+                this.prev_cr = false
+                if ch == '\n' {
+                    i++
+                    continue
+                }
+            }
+            if ch == '\r' {
+                this.emit("\r\n") !>
+                this.line_start = true
+                this.prev_cr = true
+                i++
+                continue
+            }
+            if ch == '\n' {
+                this.emit("\r\n") !>
+                this.line_start = true
+                i++
+                continue
+            }
+            if this.line_start {
+                if ch == '.' : this.emit_byte('.') !>
+                this.emit_byte(ch) !>
+                this.line_start = false
+                i++
+                continue
+            }
+            // Fast path: scan a span of safe bytes without CR or LF
+            let start = i
+            while i < len && data[i] != '\r' && data[i] != '\n' : i++
+            this.emit(data.view(start, i - start)) !>
+        }
+    }
+
+    fn finish() !Error {
+        this.prev_cr = false
+        if !this.line_start : this.emit("\r\n") !>
+        this.emit(".\r\n") !>
+        this.flush() !>
+    }
+
+    fn emit(data: local &[u8]) !Error {
+        if data.length == 0 : return
+        if this.buf.length + data.length > DATA_CHUNK {
+            this.flush() !>
+            if data.length >= DATA_CHUNK {
+                this.client.write(data) !>
+                this.bytes_sent += data.length
+                return
+            }
+        }
+        this.buf.write(data)
+        this.bytes_sent += data.length
+    }
+
+    fn emit_byte(ch: u8) !Error {
+        if this.buf.length >= DATA_CHUNK : this.flush() !>
+        this.buf.write_byte(ch)
+        this.bytes_sent++
+    }
+
+    fn flush() !Error {
+        if this.buf.length == 0 : return
+        this.client.write(this.buf) !>
+        this.buf.clear()
+    }
 }
 
-// The message as DATA sends it: CRLF line breaks, a dot doubled at the start of a line so the
-// server does not take it for the end, and the `.` line that is the end
-fn stuff_data(data: String) ByteBuffer {
-    let out = ByteBuffer.new(data.length + data.length / 32 + 8)
+// Computes the exact wire byte length of `data` after CRLF normalization, dot-stuffing, and the
+// final `.\r\n` terminator without allocating.
+fn stuffed_size(data: local &[u8]) uint {
+    let total: uint = 0
     let line_start = true
     let i: uint = 0
-    while i < data.length {
+    let len = data.length
+    while i < len {
         let ch = data[i++]
         if ch == '\r' || ch == '\n' {
-            if ch == '\r' && i < data.length && data[i] == '\n' : i++
-            out.write("\r\n")
+            if ch == '\r' && i < len && data[i] == '\n' : i++
+            total += 2
             line_start = true
             continue
         }
-        if line_start && ch == '.' : out.write_byte('.')
-        out.write_byte(ch)
+        if line_start && ch == '.' : total++
+        total++
         line_start = false
     }
-    if !line_start : out.write("\r\n")
-    out.write(".\r\n")
-    return out
+    if !line_start : total += 2
+    total += 3
+    return total
+}
+
+fn check_helo_name(name: String) !Error {
+    if name.length > 255 : throw .invalid("'" + name + "' is too long for a client name")
+    each name as ch {
+        if ch <= 0x20 || ch > 0x7e : throw .invalid("'" + name + "' is not a name to introduce the client with")
+    }
+}
+
+fn check_oauth_field(value: String, label: String) !Error {
+    each value as ch {
+        if ch == 0 || ch == 1 || ch == '\r' || ch == '\n' {
+            throw .invalid("OAuth " + label + " cannot contain NUL, SOH or line break characters")
+        }
+    }
+}
+
+// RFC 5801 GS2 saslname escaping: '=' -> '=3D', ',' -> '=2C'
+fn gs2_escape(text: String) String {
+    if !text.contains_byte('=') && !text.contains_byte(',') : return text
+    let out = ByteBuffer.new(text.length + 8)
+    each text as ch {
+        if ch == '=' : out.write("=3D")
+        else if ch == ',' : out.write("=2C")
+        else : out.write_byte(ch)
+    }
+    return out.into_string()
+}
+
+// Parses an SMTP envelope sender; `""` and `"<>"` represent the RFC 5321 null reverse-path `<>`.
+fn parse_envelope_from(from: String, allow_utf8: bool) (String, bool) !Error {
+    let trimmed = trim_space(from)
+    if trimmed.length == 0 || trimmed == "<>" : return ("", false)
+    let sender = parse_address(from, allow_utf8) !>
+    return (sender.email, has_non_ascii(sender.email))
+}
+
+fn is_digit(ch: u8) bool {
+    return ch >= '0' && ch <= '9'
 }

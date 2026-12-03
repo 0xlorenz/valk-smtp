@@ -1,4 +1,8 @@
 use smtp
+use valk.crypto
+use valk.io
+use valk.sync
+use valk.time
 
 fn simple_message() smtp.Message {
     return smtp.Message {
@@ -76,7 +80,8 @@ test "Protocol: several messages over one connection" {
     each fake.lines as line {
         if line.starts_with("C: ") : commands.append(line.range(3, line.length - 3).split(" ").get(0) !? "")
     }
-    assert(commands.join(" ") == "EHLO MAIL RCPT DATA <message> RSET MAIL RCPT DATA <message> QUIT")
+    // After a completed DATA transaction, no redundant RSET is sent before the next MAIL FROM
+    assert(commands.join(" ") == "EHLO MAIL RCPT DATA <message> MAIL RCPT DATA <message> QUIT")
     assert(fake.messages.length == 2)
     assert((fake.messages.get(1) !? "").contains("Subject: Two"))
 }
@@ -234,4 +239,369 @@ test "Protocol: one call to send" {
     assert(await running == "ok")
     assert(fake.messages.length == 1)
     assert(fake.transcript().ends_with("C: QUIT\nS: 221 2.0.0 Bye"))
+}
+
+test "Protocol: explicit Client.reset()" {
+    let fake = fake_server()
+    let running = co serve(fake)
+    let client = smtp.connect_with(fake_config(fake)) ! { println(E.message) assert(false) return }
+    client.reset() ! { println(E.message) assert(false) return }
+    client.close()
+    assert(await running == "ok")
+    assert(fake.transcript().contains("C: RSET\nS: 250 2.0.0 Ok\nC: QUIT"))
+}
+
+test "Protocol: AUTH PLAIN falls back to two-step when credentials exceed 512 bytes" {
+    let fake = fake_server()
+    let running = co serve(fake)
+    let config = fake_config(fake)
+    config.username = "ada@example.com"
+    config.password = "p".pad_right(450, 'p')
+    config.allow_insecure_auth = true
+    let client = smtp.connect_with(config) ! { println(E.message) assert(false) return }
+    assert(client.authenticated)
+    client.close()
+    assert(await running == "ok")
+    let expected_tok = crypto.base64_encode("\x00" + config.username + "\x00" + config.password)
+    assert(fake.transcript().contains("C: AUTH PLAIN\nS: 334 \nC: " + expected_tok + "\nS: 235 2.7.0 Authentication successful"))
+}
+
+test "Protocol: AUTH CRAM-MD5 (RFC 2195 vector and auto-selection)" {
+    let fake = fake_server()
+    fake.extensions = .{ "AUTH CRAM-MD5" }
+    // RFC 2195 Section 2 test vector: user "tim", secret "tanstaaftanstaaf"
+    fake.cram_challenge = "<1896.697170952@postoffice.reston.mci.net>"
+    let running = co serve(fake)
+    let config = fake_config(fake)
+    config.username = "tim"
+    config.password = "tanstaaftanstaaf"
+    config.allow_insecure_auth = true
+    let client = smtp.connect_with(config) ! { println(E.message) assert(false) return }
+    assert(client.authenticated)
+    client.close()
+    assert(await running == "ok")
+    let expected_resp = crypto.base64_encode("tim b913a602c7eda7a495b4e6e7334d3890")
+    assert(fake.transcript().contains("C: AUTH CRAM-MD5\nS: 334 "))
+    assert(fake.transcript().contains("\nC: " + expected_resp + "\nS: 235 "))
+}
+
+test "Protocol: AUTH XOAUTH2 inline, two-step, and error challenge" {
+    // 1. Inline XOAUTH2
+    let fake1 = fake_server()
+    fake1.extensions = .{ "AUTH XOAUTH2" }
+    let run1 = co serve(fake1)
+    let c1 = fake_config(fake1)
+    c1.username = "ada@example.com"
+    c1.password = "ya29.token"
+    c1.auth = smtp.AuthMethod.xoauth2
+    c1.allow_insecure_auth = true
+    let cl1 = smtp.connect_with(c1) ! { println(E.message) assert(false) return }
+    assert(cl1.authenticated)
+    cl1.close()
+    assert(await run1 == "ok")
+    let expected1 = crypto.base64_encode("user=ada@example.com\x01auth=Bearer ya29.token\x01\x01")
+    assert(fake1.transcript().contains("C: AUTH XOAUTH2 " + expected1 + "\nS: 235 "))
+
+    // 2. Two-step XOAUTH2 for long JWT token (> 512-byte command line)
+    let fake2 = fake_server()
+    fake2.extensions = .{ "AUTH XOAUTH2" }
+    let run2 = co serve(fake2)
+    let c2 = fake_config(fake2)
+    c2.username = "ada@example.com"
+    c2.password = "t".pad_right(500, 't')
+    c2.auth = smtp.AuthMethod.xoauth2
+    c2.allow_insecure_auth = true
+    let cl2 = smtp.connect_with(c2) ! { println(E.message) assert(false) return }
+    assert(cl2.authenticated)
+    cl2.close()
+    assert(await run2 == "ok")
+    assert(fake2.transcript().contains("C: AUTH XOAUTH2\nS: 334 \nC: "))
+
+    // 3. Error challenge (334 -> empty line ack -> 535)
+    let fake3 = fake_server()
+    fake3.extensions = .{ "AUTH XOAUTH2" }
+    fake3.auth_ok = false
+    let run3 = co serve(fake3)
+    let c3 = fake_config(fake3)
+    c3.username = "ada@example.com"
+    c3.password = "expired"
+    c3.auth = smtp.AuthMethod.xoauth2
+    c3.allow_insecure_auth = true
+    smtp.connect_with(c3) ! {
+        assert(E is .auth)
+        assert(E.reply_code == 535)
+        assert(await run3 == "ok")
+        assert(fake3.transcript().contains("S: 334 " + fake3.oauth_error_challenge + "\nC: \nS: 535 "))
+        return
+    }
+    assert(false)
+}
+
+test "Protocol: AUTH OAUTHBEARER inline, two-step, GS2 escaping, and error challenge" {
+    // 1. Inline with GS2 escaping in username
+    let fake1 = fake_server()
+    fake1.extensions = .{ "AUTH OAUTHBEARER" }
+    let run1 = co serve(fake1)
+    let c1 = fake_config(fake1)
+    c1.username = "a=b,c@example.com"
+    c1.password = "bearer-tok"
+    c1.auth = smtp.AuthMethod.oauthbearer
+    c1.allow_insecure_auth = true
+    let cl1 = smtp.connect_with(c1) ! { println(E.message) assert(false) return }
+    assert(cl1.authenticated)
+    cl1.close()
+    assert(await run1 == "ok")
+    let expected_payload = "n,a=a=3Db=2Cc@example.com,\x01host=127.0.0.1\x01port=%{fake1.port}\x01auth=Bearer bearer-tok\x01\x01"
+    assert(fake1.transcript().contains("C: AUTH OAUTHBEARER " + crypto.base64_encode(expected_payload) + "\nS: 235 "))
+
+    // 2. Error challenge (334 -> AQ== ack -> 535)
+    let fake2 = fake_server()
+    fake2.extensions = .{ "AUTH OAUTHBEARER" }
+    fake2.auth_ok = false
+    let run2 = co serve(fake2)
+    let c2 = fake_config(fake2)
+    c2.username = "ada@example.com"
+    c2.password = "expired"
+    c2.auth = smtp.AuthMethod.oauthbearer
+    c2.allow_insecure_auth = true
+    smtp.connect_with(c2) ! {
+        assert(E is .auth)
+        assert(E.reply_code == 535)
+        assert(await run2 == "ok")
+        assert(fake2.transcript().contains("S: 334 " + fake2.oauth_error_challenge + "\nC: AQ==\nS: 535 "))
+        return
+    }
+    assert(false)
+}
+
+test "Protocol: null sender (<>) and envelope override" {
+    let fake = fake_server()
+    let running = co serve(fake)
+    let client = smtp.connect_with(fake_config(fake)) ! { println(E.message) assert(false) return }
+    // Null sender with "" in send_raw
+    client.send_raw("", .{ "bob@example.com" }, "Subject: Bounce\r\n\r\nUndeliverable") ! { println(E.message) assert(false) return }
+    // Null sender with "<>" in Message.envelope_from
+    let bounce = smtp.Message {
+        from: "MAILER-DAEMON <mailer-daemon@example.com>"
+        envelope_from: "<>"
+        to: .{ "bob@example.com" }
+        subject: "DSN"
+        text: "Bounced"
+    }
+    client.send(bounce) ! { println(E.message) assert(false) return }
+    // VERP envelope override via send_with_envelope
+    let msg = smtp.Message { from: "news@example.com", to: .{ "bob@example.com" }, subject: "News", text: "Hi" }
+    client.send_with_envelope("verp+123@example.com", .{ "override@example.com" }, msg) ! { println(E.message) assert(false) return }
+    client.close()
+    assert(await running == "ok")
+    let tr = fake.transcript()
+    assert(tr.contains("C: MAIL FROM:<> SIZE="))
+    assert(tr.contains("C: MAIL FROM:<verp+123@example.com> SIZE="))
+    assert(tr.contains("C: RCPT TO:<override@example.com>"))
+    assert(fake.messages.length == 3)
+}
+
+test "Protocol: PIPELINING single, multi-recipient, and refused recipient recovery" {
+    let fake = fake_server()
+    fake.extensions = .{ "PIPELINING", "SIZE 1000000" }
+    fake.reject = .{ "bad@example.com" }
+    let running = co serve(fake)
+    let client = smtp.connect_with(fake_config(fake)) ! { println(E.message) assert(false) return }
+
+    // 1. Single recipient (MAIL + RCPT + DATA pipelined)
+    let m1 = smtp.Message { from: "a@example.com", to: .{ "ok@example.com" }, subject: "One", text: "hi" }
+    client.send(m1) ! { println(E.message) assert(false) return }
+
+    // 2. Multi-recipient with one refused: all RCPT replies drained, DATA not sent, connection stays usable
+    let m2 = smtp.Message { from: "a@example.com", to: .{ "ok@example.com", "bad@example.com", "ok2@example.com" }, subject: "Two", text: "hi" }
+    client.send(m2) ! {
+        assert(E is .recipient)
+        assert(E.address == "bad@example.com")
+    }
+    assert(fake.messages.length == 1)
+
+    // 3. Next message pipelines RSET + MAIL + RCPT + DATA and succeeds
+    let m3 = smtp.Message { from: "a@example.com", to: .{ "ok@example.com" }, subject: "Three", text: "after error" }
+    client.send(m3) ! { println(E.message) assert(false) return }
+
+    // 4. Single refused recipient (MAIL + RCPT + DATA all pipelined, server answers 503 to DATA)
+    let m4 = smtp.Message { from: "a@example.com", to: .{ "bad@example.com" }, subject: "Four", text: "nope" }
+    client.send(m4) ! {
+        assert(E is .recipient)
+        assert(E.address == "bad@example.com")
+    }
+    // Connection still usable after single-recipient pipelined failure!
+    assert(client.ping())
+
+    client.close()
+    assert(await running == "ok")
+    assert(fake.messages.length == 2)
+    assert(fake.transcript().contains("C: RSET\nS: 250 2.0.0 Ok"))
+}
+
+// A test io.Reader that yields at most `step` bytes per read to stress chunk-boundary dot-stuffing
+class TinyChunkReader is io.Reader {
+    data: String
+    offset: uint (0)
+    step: uint (3)
+
+    + fn read(buf: local mut &[u8]) uint !io.IoError {
+        if this.offset >= this.data.length : return 0
+        let take = this.data.length - this.offset
+        if take > this.step : take = this.step
+        if take > buf.length : take = buf.length
+        let i: uint = 0
+        while i < take {
+            buf[i] = this.data[this.offset + i]
+            i++
+        }
+        this.offset += take
+        return take
+    }
+}
+
+test "Protocol: send_raw_bytes and send_stream handle chunk-boundary CRLF and dot-stuffing" {
+    let fake = fake_server()
+    let running = co serve(fake)
+    let client = smtp.connect_with(fake_config(fake)) ! { println(E.message) assert(false) return }
+
+    // Crosses CR/LF and leading '.' across 1-byte and 3-byte reader chunks
+    let payload = "Subject: stream\r\n\r\n.dot1\r\n..dot2\r\n.\r\nlone-cr\r.after-cr\nlone-lf\nend"
+    let reader = TinyChunkReader { data: payload, step: 1 }
+    client.send_stream("a@example.com", .{ "b@example.com" }, reader) ! { println(E.message) assert(false) return }
+
+    // send_raw_bytes with ByteBuffer view
+    let buf = ByteBuffer.new()
+    buf.write(payload)
+    client.send_raw_bytes("a@example.com", .{ "b@example.com" }, buf) ! { println(E.message) assert(false) return }
+
+    client.close()
+    assert(await running == "ok")
+    assert(fake.raw_messages.length == 2)
+    let expected_raw = "Subject: stream\r\n\r\n..dot1\r\n...dot2\r\n..\r\nlone-cr\r\n..after-cr\r\nlone-lf\r\nend\r\n.\r\n"
+    assert((fake.raw_messages.get(0) !? "") == expected_raw)
+    assert((fake.raw_messages.get(1) !? "") == expected_raw)
+    assert(!fake.bare_newline)
+}
+
+test "Protocol: send with streaming file attachment and SIZE pre-check" {
+    let fake = fake_server()
+    fake.extensions = .{ "SIZE 500" }
+    let running = co serve(fake)
+    let client = smtp.connect_with(fake_config(fake)) ! { println(E.message) assert(false) return }
+    let m = smtp.Message { from: "a@example.com", to: .{ "b@example.com" }, subject: "File", text: "see file" }
+    m.attach_file_stream(test_cert()) ! { assert(false) return }
+    // cert.pem is > 1 KiB, so SIZE 500 rejects before MAIL FROM
+    client.send(m) ! {
+        assert(E is .rejected)
+        assert(E.message.contains("at most 500"))
+    }
+    client.close()
+    assert(await running == "ok")
+    assert(!fake.transcript().contains("MAIL FROM"))
+
+    // Now with generous SIZE limit, streaming send delivers full file cleanly
+    let fake2 = fake_server()
+    let run2 = co serve(fake2)
+    let client2 = smtp.connect_with(fake_config(fake2)) ! { println(E.message) assert(false) return }
+    client2.send(m) ! { println(E.message) assert(false) return }
+    client2.close()
+    assert(await run2 == "ok")
+    assert(fake2.messages.length == 1)
+    assert((fake2.messages.get(0) !? "").contains("filename=\"cert.pem\""))
+}
+
+test "Protocol: SMTPUTF8 and 8BITMIME negotiation" {
+    // Server advertising SMTPUTF8 + 8BITMIME
+    let fake = fake_server()
+    fake.extensions = .{ "SIZE 1000000", "8BITMIME", "SMTPUTF8" }
+    let running = co serve(fake)
+    let client = smtp.connect_with(fake_config(fake)) ! { println(E.message) assert(false) return }
+    let msg = smtp.Message {
+        from: "Zoë <zoë@example.com>"
+        to: .{ "jürgen@example.com" }
+        subject: "UTF8"
+        text: "Grüße aus Köln"
+        smtputf8: true
+        allow_8bit: true
+    }
+    client.send(msg) ! { println(E.message) assert(false) return }
+    client.close()
+    assert(await running == "ok")
+    assert(fake.transcript().contains("C: MAIL FROM:<zoë@example.com> SIZE="))
+    assert(fake.transcript().contains(" BODY=8BITMIME SMTPUTF8\n"))
+
+    // Server WITHOUT SMTPUTF8 rejects UTF-8 envelope addresses cleanly before MAIL FROM
+    let fake2 = fake_server()
+    fake2.extensions = .{ "SIZE 1000000" }
+    let run2 = co serve(fake2)
+    let client2 = smtp.connect_with(fake_config(fake2)) ! { println(E.message) assert(false) return }
+    client2.send(msg) ! { assert(E is .invalid) }
+    client2.close()
+    assert(await run2 == "ok")
+    assert(!fake2.transcript().contains("MAIL FROM"))
+}
+
+test "Protocol: on_debug callback captures redacted transcript" {
+    let fake = fake_server()
+    let running = co serve(fake)
+    let logged = Array[String]{}
+    let config = fake_config(fake)
+    config.username = "ada@example.com"
+    config.password = "super-secret-password"
+    config.allow_insecure_auth = true
+    config.on_debug = fn(line: String) { logged.append(line) }
+    let client = smtp.connect_with(config) ! { println(E.message) assert(false) return }
+    client.close()
+    assert(await running == "ok")
+    let joined = logged.join("\n")
+    assert(joined.contains("C: EHLO client.test"))
+    assert(joined.contains("C: AUTH PLAIN <credentials>"))
+    assert(!joined.contains("super-secret-password"))
+    assert(!joined.contains("AGFkYUBleGFtcGxlLmNvbQ"))
+}
+
+test "Protocol: local_host binding and CancelToken" {
+    // local_host binding to 127.0.0.1
+    let fake = fake_server()
+    let running = co serve(fake)
+    let config = fake_config(fake)
+    config.local_host = "127.0.0.1"
+    let client = smtp.connect_with(config) ! { println(E.message) assert(false) return }
+    client.close()
+    assert(await running == "ok")
+
+    // Pre-cancelled CancelToken rejects before connecting
+    let token = sync.CancelToken.new() ! { assert(false) return }
+    token.cancel()
+    let c2 = fake_config(fake)
+    c2.cancel = token
+    smtp.connect_with(c2) ! {
+        assert(E is .closed)
+        assert(E.message.contains("cancelled"))
+        return
+    }
+    assert(false)
+}
+
+fn cancel_after(token: sync.CancelToken, ms: uint) {
+    time.sleep_ms(ms)
+    token.cancel()
+}
+
+test "Protocol: CancelToken interrupts a slow server" {
+    let fake = fake_server()
+    fake.greeting = ""
+    let running = co serve(fake)
+    let token = sync.CancelToken.new() ! { assert(false) return }
+    let config = fake_config(fake)
+    config.timeout_ms = 5000
+    config.cancel = token
+    co cancel_after(token, 100)
+    smtp.connect_with(config) ! {
+        assert(E is .closed)
+        await running
+        return
+    }
+    assert(false)
 }

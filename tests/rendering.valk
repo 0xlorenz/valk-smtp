@@ -252,10 +252,10 @@ test "Rendering: attachments" {
     let decoded = crypto.base64_decode(body.replace("\r\n", "")) ! { assert(false) return }
     assert(decoded == data)
 
-    // A name outside ASCII goes as RFC 2231 and as encoded-words
+    // A name outside ASCII goes as RFC 2231 (with RFC 6266 ASCII fallback) and folded encoded-words
     let pdf = (parts.get(3) !? "").replace("\r\n ", " ")
     assert(pdf.contains("Content-Type: application/pdf; name=\"=?utf-8?B?"))
-    assert(pdf.contains("Content-Disposition: attachment; filename*=utf-8''Caf\%C3\%A9\%20\%22menu\%22.pdf\r\n"))
+    assert(pdf.contains("Content-Disposition: attachment; filename=\"Caf_ \\\"menu\\\".pdf\"; filename*=utf-8''Caf\%C3\%A9\%20\%22menu\%22.pdf\r\n"))
 
     // A quote in a plain name is escaped
     let quoted = basic()
@@ -375,4 +375,193 @@ test "Rendering: every line stays short" {
     let rendered = render(message)
     assert(wire_safe(rendered))
     assert(longest_line(rendered) <= 998)
+}
+
+test "Rendering: 0-byte attachment has required CRLF before boundary" {
+    let message = basic()
+    message.attach("empty.bin", "application/octet-stream", "")
+    let rendered = render(message)
+    assert(wire_safe(rendered))
+    let at = rendered.index_of("boundary=\"") !? 0
+    let boundary = rendered.range(at + 10, 34)
+    // Header terminator (\r\n\r\n) + empty body + boundary CRLF (\r\n) + --boundary--
+    assert(rendered.contains("Content-Transfer-Encoding: base64\r\n\r\n\r\n--" + boundary + "--\r\n"))
+}
+
+test "Rendering: long non-ASCII filename uses RFC 2231 continuations and stays <= 76 chars" {
+    let message = basic()
+    let long_name = "Übersicht_für_die_nächste_Veröffentlichung_Quartal_Q4_Zusammenfassung_Änderungen.pdf"
+    message.attach(long_name, "application/pdf", "\%PDF-1.4")
+    let rendered = render(message)
+    assert(wire_safe(rendered))
+    let at = rendered.index_of("boundary=\"") !? 0
+    let boundary = rendered.range(at + 10, 34)
+    let parts = rendered.split("--" + boundary)
+    let att_part = parts.get(2) !? ""
+    let hdr_end = att_part.index_of("\r\n\r\n") !? 0
+    let att_headers = att_part.range(0, hdr_end)
+    assert(longest_line(att_headers) <= 76)
+    assert(att_headers.contains("filename*0*=utf-8''"))
+    assert(att_headers.contains("filename*1*="))
+    assert(att_headers.contains("filename=\"_bersicht"))
+    // Verify no `%XX` escape was split across continuation lines
+    each att_headers.split("\r\n") as line {
+        let trimmed = line.rtrim(";")
+        assert(!trimmed.ends_with("\%"))
+        if trimmed.length >= 2 : assert(trimmed[trimmed.length - 2] != '%')
+    }
+}
+
+test "Rendering: attachment filename rejects control chars and path separators" {
+    let bad_names = Array[String]{
+        "bad\x00name.txt",
+        "bad\x07name.txt",
+        "bad\x7fname.txt",
+        "dir/file.txt",
+        "dir\\file.txt",
+        "../etc/passwd",
+    }
+    let refused: uint = 0
+    each bad_names as name {
+        let m = basic()
+        m.attach(name, "text/plain", "x")
+        m.render() ! {
+            if E is .invalid : refused++
+            continue
+        }
+        println("accepted attachment filename: " + name)
+    }
+    assert(refused == bad_names.length)
+}
+
+test "Rendering: inline HTML attachments (multipart/related and Content-ID)" {
+    // 1. HTML + inline only -> multipart/related
+    let m1 = smtp.Message {
+        from: "ada@example.com"
+        to: .{ "bob@example.com" }
+        subject: "Inline"
+        html: "<p><img src=\"cid:logo@example.com\"></p>"
+    }
+    m1.embed("logo@example.com", "logo.png", "image/png", "\x89PNG\r\n")
+    let r1 = render(m1)
+    assert(wire_safe(r1))
+    assert(headers_of(r1).contains("\r\nContent-Type: multipart/related; boundary=\"=_"))
+    assert(r1.contains("Content-Disposition: inline; filename=\"logo.png\"\r\n"))
+    assert(r1.contains("Content-ID: <logo@example.com>\r\n"))
+
+    // 2. Text + HTML + inline + regular attachment -> mixed -> alternative -> (plain, related -> (html, inline)) + attachment
+    let m2 = basic()
+    m2.html = "<p><img src=\"cid:hero@example.com\"></p>"
+    m2.embed_bytes("<hero@example.com>", "hero.png", "image/png", "PNGDATA")
+    m2.attach("report.txt", "text/plain", "hello")
+    let r2 = render(m2)
+    assert(wire_safe(r2))
+    assert(headers_of(r2).contains("\r\nContent-Type: multipart/mixed; boundary=\"=_"))
+    assert(r2.contains("Content-Type: multipart/alternative; boundary=\"=_"))
+    assert(r2.contains("Content-Type: multipart/related; boundary=\"=_"))
+    assert(r2.contains("Content-Disposition: inline; filename=\"hero.png\"\r\n"))
+    assert(r2.contains("Content-ID: <hero@example.com>\r\n"))
+    assert(r2.contains("Content-Disposition: attachment; filename=\"report.txt\"\r\n"))
+
+    // 3. Invalid Content-ID is refused
+    let m3 = basic()
+    m3.html = "<p>x</p>"
+    m3.embed("bad cid with spaces", "a.png", "image/png", "x")
+    m3.render() ! { assert(E is .invalid) }
+    let m4 = basic()
+    m4.html = "<p>x</p>"
+    m4.embed("cid\r\nBcc: evil@example.com", "a.png", "image/png", "x")
+    m4.render() ! { assert(E is .invalid) }
+}
+
+test "Rendering: threading headers (In-Reply-To and References)" {
+    let m = basic()
+    m.in_reply_to = "<msg-2@example.com>"
+    m.references = .{ "<msg-1@example.com>", "<msg-2@example.com>", "<msg-3@example.com>", "<msg-4@example.com>" }
+    let rendered = render(m)
+    assert(wire_safe(rendered))
+    let raw_headers = rendered.range(0, rendered.index_of("\r\n\r\n") !? 0)
+    assert(longest_line(raw_headers) <= 76)
+    let hdrs = headers_of(rendered)
+    assert(hdrs.contains("\r\nIn-Reply-To: <msg-2@example.com>\r\n"))
+    assert(hdrs.contains("\r\nReferences: <msg-1@example.com> <msg-2@example.com> <msg-3@example.com> <msg-4@example.com>\r\n"))
+
+    // Invalid threading ids are refused
+    let bad1 = basic()
+    bad1.in_reply_to = "not-an-id"
+    bad1.render() ! { assert(E is .invalid) }
+    let bad2 = basic()
+    bad2.references = .{ "<ok@example.com>", "<bad@id>\r\nX-Evil: 1" }
+    bad2.render() ! { assert(E is .invalid) }
+
+    // Backward compatibility: setting In-Reply-To via `headers` still works when property is empty
+    let legacy = basic()
+    legacy.headers.set("In-Reply-To", "<legacy@example.com>")
+    assert(headers_of(render(legacy)).contains("\r\nIn-Reply-To: <legacy@example.com>\r\n"))
+    // Setting BOTH property and custom header is rejected to prevent duplicates
+    legacy.in_reply_to = "<prop@example.com>"
+    legacy.render() ! { assert(E is .invalid) }
+}
+
+test "Rendering: Cc-only and Bcc-only messages without To" {
+    let cc_only = smtp.Message {
+        from: "ada@example.com"
+        cc: .{ "cid@example.com" }
+        subject: "Cc only"
+        text: "Hi"
+    }
+    let r_cc = render(cc_only)
+    assert(wire_safe(r_cc))
+    assert(!headers_of(r_cc).contains("\r\nTo:"))
+    assert(headers_of(r_cc).contains("\r\nCc: cid@example.com\r\n"))
+
+    let bcc_only = smtp.Message {
+        from: "ada@example.com"
+        bcc: .{ "hidden@example.com" }
+        subject: "Bcc only"
+        text: "Secret"
+    }
+    let r_bcc = render(bcc_only)
+    assert(wire_safe(r_bcc))
+    assert(!headers_of(r_bcc).contains("\r\nTo:"))
+    assert(!r_bcc.contains("hidden@example.com"))
+    assert((bcc_only.recipients() !? .{}).join(",") == "hidden@example.com")
+}
+
+test "Rendering: streaming render_into and attach_file_stream match render()" {
+    let m1 = basic()
+    m1.html = "<p>Café 日本語</p><img src=\"cid:pic@example.com\">"
+    m1.text = "Café crème \n日本語のテキスト"
+    m1.attach_file(test_cert()) ! { assert(false) return }
+    m1.embed_file("pic@example.com", test_cert()) ! { assert(false) return }
+    let buf = ByteBuffer.new()
+    let written = m1.render_into(buf) ! { println(E.message) assert(false) return }
+    assert(written == buf.length)
+    let streamed = buf.into_string()
+    assert(wire_safe(streamed))
+
+    // Streaming file attachment produces identical decoded payload
+    let m2 = basic()
+    m2.attach_file_stream(test_cert()) ! { println(E.message) assert(false) return }
+    m2.embed_file_stream("pic@example.com", test_cert()) ! { println(E.message) assert(false) return }
+    m2.html = "<p><img src=\"cid:pic@example.com\"></p>"
+    let buf2 = ByteBuffer.new()
+    let n2 = m2.render_into(buf2) ! { println(E.message) assert(false) return }
+    assert(n2 == buf2.length)
+    let out2 = buf2.into_string()
+    assert(wire_safe(out2))
+    let expected_b64 = crypto.base64_encode(fs.read(test_cert()) !? "")
+    assert(out2.replace("\r\n", "").contains(expected_b64))
+
+    // Non-existent file rejected
+    m2.attach_file_stream(__DIR__ + "/assets/missing.txt") ! { assert(E is .invalid) }
+}
+
+test "Rendering: allow_8bit emits 8bit transfer encoding" {
+    let m = basic()
+    m.allow_8bit = true
+    m.text = "Grüße aus Köln — café"
+    let rendered = render(m)
+    assert(headers_of(rendered).contains("\r\nContent-Transfer-Encoding: 8bit\r\n"))
+    assert(rendered.ends_with("\r\n\r\nGrüße aus Köln — café\r\n"))
 }

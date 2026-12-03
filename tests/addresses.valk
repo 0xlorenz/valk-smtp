@@ -54,6 +54,11 @@ test "Addresses: what is refused" {
         "ada@example.com.",
         "ada@exa_mple.com",
         "ada@ex ample.com",
+        "ada@[]",
+        "ada@-example.com",
+        "ada@example-.com",
+        "ada@sub.-example.com",
+        "ada@sub.example-.com",
         "Ada <ada@example.com",
         "Ada ada@example.com>",
         "Ada <>",
@@ -76,10 +81,31 @@ test "Addresses: what is refused" {
     }
     assert(refused == bad.length)
 
-    // The limits of the parts
+    // The limits of the parts and total 254-byte RFC 5321 limit
     smtp.parse_address("a".pad_right(65, 'a') + "@example.com") ! { assert(E is .invalid) }
     smtp.parse_address("ada@" + "a".pad_right(64, 'a') + ".com") ! { assert(E is .invalid) }
+    let too_long = "a".pad_right(60, 'a') + "@" + "b".pad_right(60, 'b') + "." + "c".pad_right(60, 'c') + "." + "d".pad_right(60, 'd') + "." + "e".pad_right(20, 'e') + ".com"
+    assert(too_long.length > 254)
+    smtp.parse_address(too_long) ! { assert(E is .invalid) }
     assert(parsed("a".pad_right(64, 'a') + "@" + "a".pad_right(63, 'a') + ".com").email.length == 64 + 1 + 67)
+}
+
+test "Addresses: domain() handles empty and missing '@' safely" {
+    assert((smtp.Address { email: "" }).domain() == "")
+    assert((smtp.Address { email: "no-at-sign" }).domain() == "")
+    assert((smtp.Address { email: "ada@" }).domain() == "")
+    assert((smtp.Address { email: "@example.com" }).domain() == "example.com")
+    assert((smtp.Address { email: "ada@example.com" }).domain() == "example.com")
+}
+
+test "Addresses: SMTPUTF8 internationalized addresses" {
+    let u1 = smtp.parse_address("zoë@example.com", true) ! { assert(false) return }
+    assert(u1.email == "zoë@example.com" && u1.domain() == "example.com")
+    let u2 = smtp.parse_address("Zoë <zoë@exämple.com>", true) ! { assert(false) return }
+    assert(u2.name == "Zoë" && u2.email == "zoë@exämple.com")
+    // Invalid forms are still rejected even with allow_utf8
+    smtp.parse_address("zoë@-exämple.com", true) ! { assert(E is .invalid) }
+    smtp.parse_address("zoë@exämple.com\r\n", true) ! { assert(E is .invalid) }
 }
 
 test "Addresses: recipients are unique" {

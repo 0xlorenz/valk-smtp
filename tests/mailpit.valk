@@ -1,6 +1,7 @@
 use smtp
 use valk.core
 use valk.crypto
+use valk.fs
 use valk.http
 use valk.json
 use valk.time
@@ -268,4 +269,71 @@ test "Mailpit: a TLS port does not speak plain SMTP" {
         return
     }
     assert(false)
+}
+
+test "Mailpit: inline HTML image, 0-byte attachment, long UTF-8 filename, and threading" {
+    if !mailpit_up() : return
+    let token = unique_token()
+    let long_name = "Übersicht_für_die_nächste_Veröffentlichung_Quartal_Q4_Zusammenfassung.txt"
+    let message = smtp.Message {
+        from: "Ada <ada@example.com>"
+        to: .{ "bob@example.com" }
+        subject: "Inline " + token
+        text: "Plain fallback"
+        html: "<p>Logo: <img src=\"cid:logo@example.com\"></p>"
+        in_reply_to: "<parent@example.com>"
+        references: .{ "<root@example.com>", "<parent@example.com>" }
+    }
+    let img_bytes = "\x89PNG\r\n\x1a\nFAKEPNGDATA"
+    message.embed("logo@example.com", "logo.png", "image/png", img_bytes)
+    message.attach("empty.txt", "text/plain", "")
+    message.attach(long_name, "text/plain", "long-name-content")
+
+    smtp.send(smtp.Config { host: "127.0.0.1", port: MAILPIT_SMTP, security: smtp.Security.plain }, message) ! { println(E.message) assert(false) return }
+
+    let received = mailpit_message(MAILPIT_API, token)
+    assert(received["Subject"].string == "Inline " + token)
+    assert(received["HTML"].string == message.html)
+    let inlines = received["Inline"]
+    assert(inlines.length == 1)
+    assert(inlines[0]["FileName"].string == "logo.png")
+    assert(inlines[0]["ContentID"].string == "logo@example.com")
+    assert(mailpit_part(MAILPIT_API, received, inlines[0]["PartID"].string) == img_bytes)
+
+    let files = received["Attachments"]
+    assert(files.length == 2)
+    assert(files[0]["FileName"].string == "empty.txt")
+    assert(files[0]["Size"].int == 0)
+    assert(files[1]["FileName"].string == long_name)
+    assert(mailpit_part(MAILPIT_API, received, files[1]["PartID"].string) == "long-name-content")
+}
+
+test "Mailpit: streaming file attachment and send_stream with null sender" {
+    if !mailpit_up() : return
+    let token = unique_token()
+    let message = smtp.Message {
+        from: "Ada <ada@example.com>"
+        to: .{ "bob@example.com" }
+        subject: "StreamFile " + token
+        text: "Streamed from disk"
+    }
+    message.attach_file_stream(test_cert()) ! { println(E.message) assert(false) return }
+    let client = smtp.connect("127.0.0.1", MAILPIT_SMTP, smtp.Security.plain) ! { println(E.message) assert(false) return }
+    client.send(message) ! { println(E.message) assert(false) return }
+
+    // Also test send_stream with null reverse-path (<>)
+    let token2 = unique_token()
+    let raw = "From: MAILER-DAEMON <mailer-daemon@example.com>\r\nTo: bob@example.com\r\nSubject: Bounce " + token2 + "\r\n\r\nDelivery failed.\r\n"
+    let reader = TinyChunkReader { data: raw, step: 7 }
+    client.send_stream("", .{ "bob@example.com" }, reader) ! { println(E.message) assert(false) return }
+    client.close()
+
+    let received = mailpit_message(MAILPIT_API, token)
+    assert(received["Attachments"].length == 1)
+    assert(received["Attachments"][0]["FileName"].string == "cert.pem")
+    assert(mailpit_part(MAILPIT_API, received, received["Attachments"][0]["PartID"].string) == (fs.read(test_cert()) !? ""))
+
+    let received2 = mailpit_message(MAILPIT_API, token2)
+    assert(received2["Subject"].string == "Bounce " + token2)
+    assert(received2["Text"].string.trim("\r\n") == "Delivery failed.")
 }

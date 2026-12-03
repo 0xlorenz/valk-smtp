@@ -1,8 +1,9 @@
 # valk-smtp
 
-Sending email from [Valk](https://valk-lang.dev): an SMTP client with STARTTLS, TLS and login,
-and a message builder that writes proper MIME — text and HTML bodies, attachments, and names and
-subjects in any language. Purely written in Valk, with no os-package dependencies.
+Sending email from [Valk](https://valk-lang.dev): an SMTP client with STARTTLS, TLS, OAuth2 and
+SASL login, pipelining, and streaming zero-copy delivery, paired with a MIME message builder for
+text, HTML, inline images, attachments, threading, and international text. Purely written in Valk,
+with no os-package dependencies.
 
 Requires Valk 0.10.0 or newer.
 
@@ -24,8 +25,9 @@ let message = smtp.Message {
     bcc: .{ "archive@example.com" }          // receives it, appears nowhere in it
     subject: "Notes on the Analytical Engine"
     text: "Charles,\n\nThe notes are attached.\n\nAda"
-    html: "<p>Charles,</p><p>The notes are attached.</p><p>Ada</p>"
+    html: "<p>Charles,</p><p><img src=\"cid:logo@example.com\"></p><p>The notes are attached.</p>"
 }
+message.embed_file("logo@example.com", "logo.png") ! panic("%{E.message}")
 message.attach("notes.csv", "text/csv", "step,value\n1,0.5\n")
 message.attach_file("diagram.png") ! panic("%{E.message}")    // type from the extension
 
@@ -52,29 +54,58 @@ each messages as message {
 Addresses are written as a mail client shows them: `ada@example.com`, `Ada <ada@example.com>`,
 or `"Lovelace, Ada" <ada@example.com>`, and `Lovelace, Ada <ada@example.com>` works as well since
 every item of `to` is one address. `smtp.parse_address(text)` checks one the same way and hands
-back its `name` and `email`.
+back its `name` and `email` (pass `allow_utf8: true` for internationalized `SMTPUTF8` addresses).
 
-What `render()` does for you, and `send` calls it:
+What `render()` / `render_into()` does for you, and `send` calls it:
 
 - `Date`, `Message-ID` and `MIME-Version` are added. The id is made up once and kept in
   `message.message_id`, so a retry sends the same id; set `date` or `message_id` to choose them.
-- `text` and `html` together become a `multipart/alternative`; attachments make it a
-  `multipart/mixed`, each file in base64.
-- A subject, header or name outside ASCII is written as RFC 2047 encoded-words, and an
-  attachment name as RFC 2231. A body outside ASCII or with long lines goes as quoted-printable,
-  or base64 when it is mostly non-ASCII, with `charset=utf-8`.
+- Email threading headers are supported via `in_reply_to` and `references`.
+- `text` and `html` together become a `multipart/alternative`; inline `embed*` parts wrap `html`
+  in `multipart/related` with `Content-Disposition: inline` and `Content-ID`; regular attachments
+  wrap the message in `multipart/mixed`, each file in base64.
+- A subject, header or name outside ASCII is written as RFC 2047 encoded-words, and a non-ASCII
+  attachment name as RFC 2231 (with continuations when long) plus an RFC 6266 ASCII fallback. A
+  body outside ASCII or with long lines goes as quoted-printable, or base64 when it is mostly
+  non-ASCII, with `charset=utf-8` (or `8bit` when `allow_8bit: true` and the server supports
+  `8BITMIME`).
 - Line breaks become CRLF, long headers are folded, and no line is longer than 998 characters.
   A body that is the whole message ends with a line break, since that is how SMTP ends it.
 - Bcc recipients get the message through the envelope and are never written in it.
 
-A line break in a subject, header, name or file name would let whoever wrote it add headers
-of their own — a `Bcc` to a stranger, say. `render` refuses such a message with `invalid`
-instead of cleaning it up, and so it does for an address that is not valid.
+A line break in a subject, header, name or file name — or control characters and path separators
+in attachment filenames — is refused with `invalid` instead of being cleaned up, and so is an
+address or `Content-ID` that is not valid.
 
 More headers go in `headers`, by name: `message.headers.set("List-Unsubscribe", "<mailto:unsubscribe@example.com>")`.
 The ones the message writes itself (`From`, `Subject`, `Content-Type`, ...) are set through
 their properties instead. `message.render()` returns the whole message as text, for a look at
 what goes out or to store it.
+
+## High-Performance & Streaming APIs
+
+Alongside the ergonomic `render()`, `attach_file()`, `send()`, and `send_raw()` APIs, `valk-smtp`
+provides streaming, zero-copy APIs that avoid full-message copies and keep memory usage bounded
+on large attachments or high-throughput mailers:
+
+- `message.render_into(out: io.Writer) uint !Error` streams headers, quoted-printable, and
+  57-byte-block base64 directly into any `io.Writer` without intermediate copies.
+- `message.attach_file_stream(path)` and `message.embed_file_stream(cid, path)` stream files
+  directly from disk in fixed-size chunks when rendered or sent instead of buffering them in RAM.
+- `message.attach_bytes(...)` and `message.embed_bytes(...)` accept `local &[u8]` slices directly.
+- `client.send_raw_bytes(from, recipients, data: local &[u8])` streams raw bytes through a
+  fixed-size buffered dot-stuffing writer directly onto the socket with zero full-message copies.
+- `client.send_stream(from, recipients, reader: io.Reader, size: uint (0))` streams a pre-rendered
+  message from any `io.Reader` directly to the server with dot-stuffing and optional `SIZE` check.
+- When the server advertises `PIPELINING` (RFC 2920), `client` automatically batches envelope
+  commands (disable via `Config { pipelining: false }`), and omits redundant `RSET` round-trips
+  after completed `DATA` transactions.
+
+```rust
+let out = ByteBuffer.new()
+let bytes = message.render_into(out) ! panic("%{E.message}")
+client.send_raw_bytes("bounces@example.com", .{ "bob@example.com" }, out) ! panic("%{E.message}")
+```
 
 ## Connecting
 
@@ -96,26 +127,37 @@ let client = smtp.connect_with(smtp.Config { host: "localhost", port: 1025, secu
 | `tls` | TLS from the first byte, also called SMTPS or implicit TLS | 465 |
 | `plain` | no TLS at all, for a relay on the same machine or a test server | 25 |
 
-A URL query can set `security`, `verify=false`, `auth`, `helo_name` and
-`allow_insecure_auth=true`: `smtp://localhost:1025?security=plain`.
+A URL query can set `security`, `verify` (`true`/`false`/`1`/`0`), `auth` (`auto`, `plain`,
+`login`, `cram_md5`, `xoauth2`, `oauthbearer`), `helo_name`, `allow_insecure_auth`, `timeout_ms`,
+`server_name`, `ca_file`, and `pipelining`:
+`smtp://localhost:1025?security=plain&timeout_ms=10000`.
 
-With a `username`, the client logs in with `AUTH PLAIN` or `AUTH LOGIN`, whichever the server
-offers (`auth: smtp.AuthMethod.login` picks one). It only sends a password over TLS;
-`allow_insecure_auth: true` lifts that for a network you trust.
+With a `username`, the client logs in with `AUTH PLAIN`, `AUTH LOGIN`, or `AUTH CRAM-MD5` in
+`AuthMethod.auto` mode, or an explicit mechanism including `AuthMethod.xoauth2` and
+`AuthMethod.oauthbearer` (passing the OAuth2 bearer access token in `password`). Long credentials
+exceeding RFC 5321's 512-byte line limit automatically fall back to two-step SASL exchange. It
+only sends credentials over TLS unless `allow_insecure_auth: true` is set.
 
 The client introduces itself in `EHLO` with `helo_name`, or with the address of its own end of
 the connection, as `[192.0.2.1]`, and falls back to `HELO` for a server that has no `EHLO`.
 `client.extensions` holds what the server announced, and `client.has_extension("SMTPUTF8")`
-asks for one.
+asks for one. Pass `local_host` to bind to a specific outgoing IP, `cancel` (`sync.CancelToken`)
+to cancel in-flight I/O, or `on_debug` to capture redacted protocol transcripts without writing
+to stdout.
 
 ### TLS
 
 The certificate of the server is checked against the system certificate authorities and the
-host name, which is what a mail provider needs. For a server with a certificate of its own:
+host name (or `tls.server_name` when connecting through an IP address, tunnel, or proxy). Use
+`tls.min_version` / `tls.max_version` to constrain TLS versions:
 
 ```rust
-tls: .{ ca_file: "/etc/ssl/mail.crt" }   // trust this authority as well
-tls: .{ verify: false }                  // check nothing, open to a machine in the middle
+tls: .{
+    ca_file: "/etc/ssl/mail.crt"          // trust this authority as well
+    server_name: "smtp.example.com"       // SNI + certificate hostname override
+    min_version: net.TlsVersion.tls_1_2   // minimum TLS protocol version
+}
+tls: .{ verify: false }                   // check nothing, open to a machine in the middle
 ```
 
 A server that knows its clients by their certificate, such as a relay that trusts client
@@ -133,17 +175,19 @@ tls: .{
 
 `client.send(message)` sends the message to everyone in `to`, `cc` and `bcc`, each address
 once. It returns the server's answer, which usually names the id the message was queued under.
+Set `message.envelope_from` (or call `client.send_with_envelope(from, recipients, message)`) for
+VERP or bounce routing — pass `""` or `"<>"` for an RFC 5321 null reverse-path (`MAIL FROM:<>`).
 
 When the server refuses one recipient, nothing is sent and `recipient` is thrown with the
-address in `E.address`; the connection stays usable. `client.send_raw(from, recipients, data)`
-sends a message you rendered yourself with an envelope of your own, such as a bounce address
-that differs from `From`.
+address in `E.address`; the connection stays usable. `client.reset()` sends an explicit `RSET`,
+and `client.ping()` sends `NOOP`. `client.send_raw`, `client.send_raw_bytes`, and
+`client.send_stream` send pre-rendered messages with a custom envelope.
 
 ## Errors
 
 Everything throws `smtp.Error` (a tagged union with `to_string()` conversion to `String`).
-`E.reply_code` holds the SMTP code of the reply that caused it (0 when there was none) and
-`E.reply` its text. A code from 400 to 499 is temporary: the same message may go through later.
+`E.reply_code` holds the SMTP code of the reply that caused it (0 when there was none), `E.reply`
+its text, and `E.is_temporary` (400..499) / `E.is_permanent` (>= 500) classify retryability.
 
 | variant | when |
 | --- | --- |
@@ -155,13 +199,13 @@ Everything throws `smtp.Error` (a tagged union with `to_string()` conversion to 
 | `rejected` | the server refused the message itself, or it is larger than the server's `SIZE` |
 | `protocol` | the server sent something that is not SMTP |
 | `timeout` | the server did not answer within `timeout_ms` |
-| `closed` | the connection is closed, or the server closed it with a `421` |
+| `closed` | the connection is closed, cancelled, or the server closed it with a `421` |
 | `invalid` | the message or settings cannot be used: no recipients, a bad address, a line break in a header |
 
 ```rust
 client.send(message) ! {
     if E is .recipient : println("No such mailbox: " + E.address)
-    else if E.reply_code >= 400 && E.reply_code < 500 : println("Try again later: " + E.message)
+    else if E.is_temporary : println("Try again later: " + E.message)
     else : println(E.message)
 }
 ```
@@ -184,14 +228,10 @@ checks the sources and `make docs` regenerates the API documentation. Override t
 
 ## Not supported
 
-- Internationalized addresses (`SMTPUTF8`): the address itself must be ASCII. Names, subjects,
-  bodies and file names can hold any text.
-- Login mechanisms other than `PLAIN` and `LOGIN`, such as `XOAUTH2` or `CRAM-MD5`.
-- `PIPELINING`, `CHUNKING` and 8-bit transfer: commands go one at a time and bodies are encoded
-  to 7-bit, which every server takes.
+- `CHUNKING` (`BDAT`): messages are transferred via `DATA` with streaming dot-stuffing, which
+  every server accepts.
 - Delivery status notifications (`DSN`) and partial delivery: a refused recipient stops the
   whole message.
-- Inline images referenced from the HTML by `cid:` (`multipart/related`), and signing (DKIM,
-  S/MIME). DKIM belongs to the relay that sends the mail on, in most setups.
+- Cryptographic message signing (DKIM, S/MIME): DKIM typically belongs to the sending relay.
 - Delivering straight to the recipient's server by its MX record: send through a relay or a
   mail provider.

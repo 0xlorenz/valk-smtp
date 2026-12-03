@@ -78,7 +78,7 @@ test "Errors: a refused login" {
 
 test "Errors: no login mechanism in common" {
     let fake = fake_server()
-    fake.extensions = .{ "AUTH CRAM-MD5 XOAUTH2" }
+    fake.extensions = .{ "AUTH GSSAPI NTLM" }
     let running = co serve(fake)
     let config = fake_config(fake)
     config.username = "ada@example.com"
@@ -86,7 +86,7 @@ test "Errors: no login mechanism in common" {
     config.allow_insecure_auth = true
     smtp.connect_with(config) ! {
         assert(E is .auth)
-        assert(E.message.contains("CRAM-MD5 XOAUTH2"))
+        assert(E.message.contains("GSSAPI NTLM"))
         await running
         return
     }
@@ -236,4 +236,87 @@ test "Errors: a message that cannot be sent" {
     assert(await running == "ok")
     // None of it reached the server
     assert(!fake.transcript().contains("MAIL"))
+}
+
+test "Errors: is_temporary and is_permanent helpers" {
+    let temp: smtp.Error = .rejected("try later", 451, "4.7.1 Try again")
+    assert(temp.is_temporary && !temp.is_permanent)
+    let perm: smtp.Error = .recipient("no user", 550, "5.1.1 Unknown", "x@example.com")
+    assert(!perm.is_temporary && perm.is_permanent)
+    let none: smtp.Error = .invalid("bad")
+    assert(!none.is_temporary && !none.is_permanent)
+}
+
+test "Errors: 421 after DATA throws closed and drops client" {
+    let fake = fake_server()
+    fake.data_reply = "421 4.3.2 Service shutting down after DATA"
+    let running = co serve(fake)
+    let client = smtp.connect_with(fake_config(fake)) ! { println(E.message) assert(false) return }
+    client.send(simple_message()) ! {
+        assert(E is .closed)
+        assert(E.reply_code == 421)
+        assert(E.is_temporary)
+        assert(client.closed)
+        await running
+        return
+    }
+    assert(false)
+}
+
+test "Errors: reply line exceeding MAX_REPLY_LINE is rejected and drops client" {
+    let fake = fake_server()
+    // 70,000 bytes + CRLF: crosses the 65,536-byte limit inside the next 16 KiB RECV_CHUNK
+    fake.mail_reply = "250 " + "x".pad_right(70000, 'x')
+    let running = co serve(fake)
+    let client = smtp.connect_with(fake_config(fake)) ! { println(E.message) assert(false) return }
+    client.send(simple_message()) ! {
+        assert(E is .protocol)
+        assert(client.closed)
+        await running
+        return
+    }
+    assert(false)
+}
+
+test "Errors: reply exceeding MAX_REPLY_LINES is rejected" {
+    let fake = fake_server()
+    fake.extra_greeting_lines = 1005
+    let running = co serve(fake)
+    smtp.connect_with(fake_config(fake)) ! {
+        assert(E is .protocol)
+        await running
+        return
+    }
+    assert(false)
+}
+
+test "Errors: AUTH PLAIN rejects NUL bytes in credentials" {
+    let fake = fake_server()
+    let running = co serve(fake)
+    let config = fake_config(fake)
+    config.username = "ada\x00evil"
+    config.password = "secret"
+    config.allow_insecure_auth = true
+    smtp.connect_with(config) ! {
+        assert(E is .invalid)
+        await running
+        return
+    }
+    assert(false)
+}
+
+test "Errors: XOAUTH2 and OAUTHBEARER reject control separators" {
+    let fake = fake_server()
+    let running = co serve(fake)
+    let config = fake_config(fake)
+    config.username = "ada@example.com"
+    config.password = "tok\x01en"
+    config.auth = smtp.AuthMethod.xoauth2
+    config.allow_insecure_auth = true
+    smtp.connect_with(config) ! {
+        assert(E is .invalid)
+        await running
+        return
+    }
+    assert(false)
 }

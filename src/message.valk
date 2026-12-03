@@ -1,4 +1,5 @@
 use valk.fs
+use valk.io
 use valk.time
 
 /// A file sent along with a message.
@@ -8,7 +9,16 @@ use valk.time
     /// The MIME type, such as `application/pdf` or `text/csv; charset=utf-8`.
     + content_type: String ("application/octet-stream")
     /// The bytes of the file.
-    + data: String
+    + data: String ("")
+    /// Optional path to a file on disk to stream while rendering, avoiding buffering the whole
+    /// file in memory. Used when non-empty and `data` is empty.
+    + file_path: String ("")
+    /// Optional `Content-ID` (with or without surrounding `<` `>`), used to reference an inline
+    /// part as `cid:...` from HTML.
+    + content_id: String ("")
+    /// Whether the part is shown inline (wrapped with HTML in `multipart/related` when HTML is
+    /// present) rather than as a downloadable attachment.
+    + inline: bool (false)
 }
 
 /// An email: who it is from and for, what it says, and what comes with it.
@@ -27,8 +37,12 @@ use valk.time
 /// message.attach("report.csv", "text/csv", "a,b\n1,2\n")
 /// ```
 + class Message {
-    /// The sender. It is also the address bounces go back to.
+    /// The sender shown in the `From` header. Also used for SMTP `MAIL FROM` unless
+    /// `envelope_from` is set.
     + from: String ("")
+    /// Optional SMTP envelope sender (`MAIL FROM`) for VERP or bounce routing. Set to `"<>"`
+    /// for a null reverse-path. Empty uses `from`.
+    + envelope_from: String ("")
     /// The main recipients.
     + to: Array[String] (.{})
     /// Recipients who receive a copy, visible to everyone.
@@ -47,20 +61,36 @@ use valk.time
     /// More headers, such as `List-Unsubscribe` or `X-Priority`, by name. The headers this
     /// class writes itself cannot be set here.
     + headers: Map[String] (.{})
-    /// The files that go with the message.
+    /// The files (and inline parts) that go with the message.
     + attachments: Array[Attachment] (.{})
     /// The date the message shows; null uses the moment it is rendered.
     + date: ?time.DateTime (null)
     /// The `Message-ID` header, such as `<id@example.com>`. Empty makes one up when the message is
     /// rendered, and keeps it here, so that sending the message again sends the same id.
     + message_id: String ("")
+    /// Optional `In-Reply-To` message id, such as `<prev@example.com>`, for email threading.
+    + in_reply_to: String ("")
+    /// Optional `References` message ids, such as `.{ "<root@example.com>", "<prev@example.com>" }`,
+    /// for email threading.
+    + references: Array[String] (.{})
+    /// Allows internationalized UTF-8 email addresses (`SMTPUTF8`, RFC 6531). Sending such a
+    /// message requires the server to advertise `SMTPUTF8`.
+    + smtputf8: bool (false)
+    /// Allows sending UTF-8 text bodies as `8bit` instead of quoted-printable/base64 when all
+    /// lines fit within 998 bytes. `Client.send` negotiates `BODY=8BITMIME` when advertised.
+    + allow_8bit: bool (false)
 
     /// Adds a file with its name, MIME type and bytes.
     + fn attach(filename: String, content_type: String, data: String) {
         this.attachments.append(Attachment { filename: filename, content_type: content_type, data: data })
     }
 
-    /// Adds the file at `path`, under its own name.
+    /// Adds a file with its name, MIME type and raw byte slice.
+    + fn attach_bytes(filename: String, content_type: String, data: local &[u8]) {
+        this.attachments.append(Attachment { filename: filename, content_type: content_type, data: bytes_to_string(data) })
+    }
+
+    /// Adds the file at `path`, under its own name, reading its contents into memory.
     ///
     /// An empty `content_type` is taken from the file extension, and is
     /// `application/octet-stream` for an extension `fs.mime_type` does not know. Throws
@@ -71,6 +101,72 @@ use valk.time
         this.attach(name, content_type.length > 0 ? content_type : fs.mime_type(fs.extension(name)), data)
     }
 
+    /// Adds the file at `path`, under its own name, to be streamed directly from disk when
+    /// rendered or sent instead of buffering the entire file in memory.
+    ///
+    /// Throws `invalid` when `path` does not refer to a readable regular file.
+    + fn attach_file_stream(path: String, content_type: String ("")) !Error {
+        let stream = fs.stream(path) ! throw .invalid("Cannot read the file '" + path + "'")
+        stream.close() _
+        let name = fs.basename(path)
+        this.attachments.append(Attachment {
+            filename: name
+            content_type: content_type.length > 0 ? content_type : fs.mime_type(fs.extension(name))
+            file_path: path
+        })
+    }
+
+    /// Embeds an inline part referenced from `html` as `<img src="cid:...">` (`multipart/related`).
+    + fn embed(content_id: String, filename: String, content_type: String, data: String) {
+        this.attachments.append(Attachment {
+            filename: filename
+            content_type: content_type
+            data: data
+            content_id: content_id
+            inline: true
+        })
+    }
+
+    /// Embeds an inline part from a raw byte slice, referenced from `html` via `cid:...`.
+    + fn embed_bytes(content_id: String, filename: String, content_type: String, data: local &[u8]) {
+        this.attachments.append(Attachment {
+            filename: filename
+            content_type: content_type
+            data: bytes_to_string(data)
+            content_id: content_id
+            inline: true
+        })
+    }
+
+    /// Embeds the file at `path` as an inline part referenced from `html` via `cid:...`.
+    ///
+    /// Throws `invalid` when the file cannot be read or `content_id` is invalid.
+    + fn embed_file(content_id: String, path: String, content_type: String ("")) !Error {
+        if content_id.length == 0 : throw .invalid("An embedded attachment needs a Content-ID")
+        check_content_id(content_id) !>
+        let data = fs.read(path) ! throw .invalid("Cannot read the file '" + path + "'")
+        let name = fs.basename(path)
+        this.embed(content_id, name, content_type.length > 0 ? content_type : fs.mime_type(fs.extension(name)), data)
+    }
+
+    /// Embeds the file at `path` as an inline part streamed directly from disk when rendered.
+    ///
+    /// Throws `invalid` when the file cannot be opened or `content_id` is invalid.
+    + fn embed_file_stream(content_id: String, path: String, content_type: String ("")) !Error {
+        if content_id.length == 0 : throw .invalid("An embedded attachment needs a Content-ID")
+        check_content_id(content_id) !>
+        let stream = fs.stream(path) ! throw .invalid("Cannot read the file '" + path + "'")
+        stream.close() _
+        let name = fs.basename(path)
+        this.attachments.append(Attachment {
+            filename: name
+            content_type: content_type.length > 0 ? content_type : fs.mime_type(fs.extension(name))
+            file_path: path
+            content_id: content_id
+            inline: true
+        })
+    }
+
     /// Returns the addresses the message is delivered to: `to`, `cc` and `bcc`, without the
     /// names and without doubles.
     ///
@@ -78,9 +174,9 @@ use valk.time
     + fn recipients() Array[String] !Error {
         let result = Array[String]{}
         let seen = HashSet[String]{}
-        each this.to as text : add_recipient(result, seen, text, "to") !>
-        each this.cc as text : add_recipient(result, seen, text, "cc") !>
-        each this.bcc as text : add_recipient(result, seen, text, "bcc") !>
+        each this.to as text : add_recipient(result, seen, text, "to", this.smtputf8) !>
+        each this.cc as text : add_recipient(result, seen, text, "cc", this.smtputf8) !>
+        each this.bcc as text : add_recipient(result, seen, text, "bcc", this.smtputf8) !>
         return result
     }
 
@@ -91,119 +187,243 @@ use valk.time
     /// valid, or a header holds a line break, which could otherwise smuggle in headers of its
     /// own.
     + fn render() String !Error {
+        let estimate: uint = 1024 + this.text.length + this.html.length
+        each this.attachments as attachment {
+            if attachment.data.length > 0 {
+                estimate += base64_lines_wire_size(attachment.data.length) + 256
+            }
+        }
+        let out = ByteBuffer.new(estimate)
+        this.render_into(out) !>
+        return out.into_string()
+    }
+
+    /// Streams the rendered RFC 5322 / MIME message directly into `out` and returns the total
+    /// number of bytes written.
+    ///
+    /// Validates all headers, addresses and attachments before writing any bytes. Encodes text
+    /// bodies and attachments in fixed-size chunks (including streaming `file_path` attachments
+    /// from disk) without allocating full-message copies.
+    + fn render_into(out: io.Writer) uint !Error {
         if trim_space(this.from).length == 0 : throw .invalid("The message has no sender in `from`")
-        let from = field_address(this.from, "from") !>
-        let to = field_addresses(this.to, "to") !>
-        let cc = field_addresses(this.cc, "cc") !>
-        let bcc = field_addresses(this.bcc, "bcc") !>
+        let from = field_address(this.from, "from", this.smtputf8) !>
+        let to = field_addresses(this.to, "to", this.smtputf8) !>
+        let cc = field_addresses(this.cc, "cc", this.smtputf8) !>
+        let bcc = field_addresses(this.bcc, "bcc", this.smtputf8) !>
         if to.length + cc.length + bcc.length == 0 : throw .invalid("The message has no recipients in `to`, `cc` or `bcc`")
         if has_line_break(this.subject) : throw .invalid("The subject cannot contain a line break")
 
-        let out = ByteBuffer.new(1024 + this.text.length + this.html.length)
-        let date = this.date ?? time.DateTime.now()
-        out.write("Date: ")
-        out.write(format_date(date))
-        out.write("\r\n")
-        write_folded(out, "From", address_tokens(from))
-        if to.length > 0 : write_folded(out, "To", address_list_tokens(to))
-        if cc.length > 0 : write_folded(out, "Cc", address_list_tokens(cc))
+        let reply_to: ?Address = null
         if trim_space(this.reply_to).length > 0 {
-            let reply_to = field_address(this.reply_to, "reply_to") !>
-            write_folded(out, "Reply-To", address_tokens(reply_to))
+            reply_to = field_address(this.reply_to, "reply_to", this.smtputf8) !>
         }
-        if this.subject.length > 0 : write_folded(out, "Subject", text_tokens(this.subject))
 
-        if this.message_id.length == 0 : this.message_id = "<" + random_hex(16) + "@" + from.domain() + ">"
+        if this.message_id.length == 0 {
+            let domain = from.domain()
+            if domain.length == 0 || has_non_ascii(domain) : domain = "localhost"
+            this.message_id = "<" + random_hex(16) + "@" + domain + ">"
+        }
         check_message_id(this.message_id) !>
-        out.write("Message-ID: ")
-        out.write(this.message_id)
-        out.write("\r\n")
+
+        if this.in_reply_to.length > 0 : check_message_id(this.in_reply_to) !>
+        each this.references as ref_id : check_message_id(ref_id) !>
 
         each this.headers as value, name {
-            check_header(name, value) !>
-            write_folded(out, name, text_tokens(value))
-        }
-        out.write("MIME-Version: 1.0\r\n")
-        this.write_body(out) !>
-        return out.to_string()
-    }
-
-    // Everything from the Content-Type of the message on
-    fn write_body(out: ByteBuffer) !Error {
-        if this.attachments.length == 0 {
-            this.write_content(out, false)
-            return
+            check_header(name, value, this.in_reply_to.length > 0, this.references.length > 0) !>
         }
         each this.attachments as attachment : check_attachment(attachment) !>
 
-        let boundary = new_boundary()
-        out.write("Content-Type: multipart/mixed; boundary=\"" + boundary + "\"\r\n\r\n")
-        if this.text.length > 0 || this.html.length > 0 {
-            out.write("--" + boundary + "\r\n")
-            this.write_content(out, true)
+        let writer = StreamWriter { out: out }
+        let date = this.date ?? time.DateTime.now()
+        writer.write("Date: ") !>
+        writer.write(format_date(date)) !>
+        writer.write("\r\n") !>
+        write_folded(writer, "From", address_tokens(from)) !>
+        if to.length > 0 : write_folded(writer, "To", address_list_tokens(to)) !>
+        if cc.length > 0 : write_folded(writer, "Cc", address_list_tokens(cc)) !>
+        if isset(reply_to) : write_folded(writer, "Reply-To", address_tokens(reply_to)) !>
+        if this.subject.length > 0 : write_folded(writer, "Subject", text_tokens(this.subject)) !>
+
+        writer.write("Message-ID: ") !>
+        writer.write(this.message_id) !>
+        writer.write("\r\n") !>
+        if this.in_reply_to.length > 0 {
+            writer.write("In-Reply-To: ") !>
+            writer.write(this.in_reply_to) !>
+            writer.write("\r\n") !>
         }
-        each this.attachments as attachment {
-            out.write("--" + boundary + "\r\n")
-            write_attachment(out, attachment)
+        if this.references.length > 0 {
+            write_folded(writer, "References", this.references) !>
         }
-        out.write("--" + boundary + "--\r\n")
+
+        each this.headers as value, name {
+            write_folded(writer, name, text_tokens(value)) !>
+        }
+        writer.write("MIME-Version: 1.0\r\n") !>
+        this.write_body(writer) !>
+        writer.flush() !>
+        return writer.total
     }
 
-    // The text and HTML bodies: one part, or both as alternatives of each other
-    fn write_content(out: ByteBuffer, in_multipart: bool) {
+    fn validate() !Error {
+        if trim_space(this.from).length == 0 : throw .invalid("The message has no sender in `from`")
+        field_address(this.from, "from", this.smtputf8) !>
+        let to = field_addresses(this.to, "to", this.smtputf8) !>
+        let cc = field_addresses(this.cc, "cc", this.smtputf8) !>
+        let bcc = field_addresses(this.bcc, "bcc", this.smtputf8) !>
+        if to.length + cc.length + bcc.length == 0 : throw .invalid("The message has no recipients in `to`, `cc` or `bcc`")
+        if has_line_break(this.subject) : throw .invalid("The subject cannot contain a line break")
+        if trim_space(this.reply_to).length > 0 : field_address(this.reply_to, "reply_to", this.smtputf8) !>
+        if this.message_id.length > 0 : check_message_id(this.message_id) !>
+        if this.in_reply_to.length > 0 : check_message_id(this.in_reply_to) !>
+        each this.references as ref_id : check_message_id(ref_id) !>
+        each this.headers as value, name {
+            check_header(name, value, this.in_reply_to.length > 0, this.references.length > 0) !>
+        }
+        each this.attachments as attachment : check_attachment(attachment) !>
+    }
+
+    fn has_streaming_attachments() bool {
+        each this.attachments as attachment {
+            if attachment.file_path.length > 0 && attachment.data.length == 0 : return true
+        }
+        return false
+    }
+
+    // Everything from the Content-Type of the message on
+    fn write_body(out: StreamWriter) !Error {
+        let regular = Array[Attachment]{}
+        let inlines = Array[Attachment]{}
+        each this.attachments as attachment {
+            if attachment.inline : inlines.append(attachment)
+            else : regular.append(attachment)
+        }
+
+        // Inline attachments without an HTML body fall back into multipart/mixed
+        if inlines.length > 0 && this.html.length == 0 {
+            each inlines as attachment : regular.append(attachment)
+            inlines = .{}
+        }
+
+        if regular.length == 0 {
+            this.write_content(out, false, inlines) !>
+            return
+        }
+
+        let boundary = new_boundary()
+        out.write("Content-Type: multipart/mixed; boundary=\"" + boundary + "\"\r\n\r\n") !>
+        if this.text.length > 0 || this.html.length > 0 {
+            out.write("--" + boundary + "\r\n") !>
+            this.write_content(out, true, inlines) !>
+        }
+        each regular as attachment {
+            out.write("--" + boundary + "\r\n") !>
+            write_attachment(out, attachment) !>
+        }
+        out.write("--" + boundary + "--\r\n") !>
+    }
+
+    // The text and HTML bodies (plus optional inline parts wrapped with HTML in multipart/related)
+    fn write_content(out: StreamWriter, in_multipart: bool, inlines: Array[Attachment]) !Error {
         if this.text.length > 0 && this.html.length > 0 {
             let boundary = new_boundary()
-            out.write("Content-Type: multipart/alternative; boundary=\"" + boundary + "\"\r\n\r\n")
-            out.write("--" + boundary + "\r\n")
-            write_text_part(out, "text/plain", this.text, true)
-            out.write("--" + boundary + "\r\n")
-            write_text_part(out, "text/html", this.html, true)
-            out.write("--" + boundary + "--\r\n")
+            out.write("Content-Type: multipart/alternative; boundary=\"" + boundary + "\"\r\n\r\n") !>
+            out.write("--" + boundary + "\r\n") !>
+            write_text_part(out, "text/plain", this.text, true, this.allow_8bit) !>
+            out.write("--" + boundary + "\r\n") !>
+            this.write_html_part(out, true, inlines) !>
+            out.write("--" + boundary + "--\r\n") !>
             return
         }
         if this.html.length > 0 {
-            write_text_part(out, "text/html", this.html, in_multipart)
+            this.write_html_part(out, in_multipart, inlines) !>
             return
         }
-        write_text_part(out, "text/plain", this.text, in_multipart)
+        write_text_part(out, "text/plain", this.text, in_multipart, this.allow_8bit) !>
+    }
+
+    fn write_html_part(out: StreamWriter, in_multipart: bool, inlines: Array[Attachment]) !Error {
+        if inlines.length == 0 {
+            write_text_part(out, "text/html", this.html, in_multipart, this.allow_8bit) !>
+            return
+        }
+        let boundary = new_boundary()
+        out.write("Content-Type: multipart/related; boundary=\"" + boundary + "\"\r\n\r\n") !>
+        out.write("--" + boundary + "\r\n") !>
+        write_text_part(out, "text/html", this.html, true, this.allow_8bit) !>
+        each inlines as attachment {
+            out.write("--" + boundary + "\r\n") !>
+            write_attachment(out, attachment) !>
+        }
+        out.write("--" + boundary + "--\r\n") !>
     }
 }
 
 // Headers and body of one text part. Inside a multipart the CRLF before the next boundary
 // belongs to that boundary, so one is always added there.
-fn write_text_part(out: ByteBuffer, type: String, content: String, in_multipart: bool) {
-    let text = normalize_newlines(content)
-    out.write("Content-Type: " + type + "; charset=utf-8\r\n")
-    if is_7bit(text) {
-        out.write("Content-Transfer-Encoding: 7bit\r\n\r\n")
-        out.write(text)
-        if in_multipart || !text.ends_with("\r\n") : out.write("\r\n")
+fn write_text_part(out: StreamWriter, type: String, content: String, in_multipart: bool, allow_8bit: bool) !Error {
+    let stats = analyze_text(content)
+    out.write("Content-Type: " + type + "; charset=utf-8\r\n") !>
+    if stats.is_7bit {
+        out.write("Content-Transfer-Encoding: 7bit\r\n\r\n") !>
+        write_normalized_text(out, content) !>
+        if in_multipart || !stats.ends_with_newline : out.write("\r\n") !>
         return
     }
-    if mostly_8bit(text) {
-        out.write("Content-Transfer-Encoding: base64\r\n\r\n")
-        write_base64_lines(out, text)
+    if allow_8bit && stats.is_8bit_safe {
+        out.write("Content-Transfer-Encoding: 8bit\r\n\r\n") !>
+        write_normalized_text(out, content) !>
+        if in_multipart || !stats.ends_with_newline : out.write("\r\n") !>
         return
     }
-    out.write("Content-Transfer-Encoding: quoted-printable\r\n\r\n")
-    out.write(quoted_printable(text))
-    if in_multipart || !text.ends_with("\r\n") : out.write("\r\n")
+    if stats.mostly_8bit {
+        out.write("Content-Transfer-Encoding: base64\r\n\r\n") !>
+        write_base64_normalized_text(out, content) !>
+        return
+    }
+    out.write("Content-Transfer-Encoding: quoted-printable\r\n\r\n") !>
+    write_quoted_printable(out, content) !>
+    if in_multipart || !stats.ends_with_newline : out.write("\r\n") !>
 }
 
-fn write_attachment(out: ByteBuffer, attachment: Attachment) {
+fn write_attachment(out: StreamWriter, attachment: Attachment) !Error {
     let name = attachment.filename
     let type = attachment.content_type.length > 0 ? attachment.content_type : "application/octet-stream"
-    // Plain names are quoted; others go as RFC 2231 in the disposition, which is the standard,
-    // and as encoded-words in the type, which older clients read instead
+    let disp = attachment.inline ? "inline" : "attachment"
+    // Plain names are quoted; others go as RFC 2231 (with RFC 6266 ASCII fallback and
+    // continuations when long) in the disposition, and folded encoded-words in the type.
     if needs_encoding(name) {
-        write_folded(out, "Content-Type", .{ type + ";", "name=\"" + encoded_words(name).join(" ") + "\"" })
-        write_folded(out, "Content-Disposition", .{ "attachment;", "filename*=" + rfc2231_value(name) })
+        let words = encoded_words(name)
+        let ct_tokens = Array[String]{ type + ";" }
+        if words.length == 1 {
+            ct_tokens.append("name=\"" + (words.get(0) !? "") + "\"")
+        } else {
+            each words as word, index {
+                if index == 0 : ct_tokens.append("name=\"" + word)
+                else if index + 1 == words.length : ct_tokens.append(word + "\"")
+                else : ct_tokens.append(word)
+            }
+        }
+        write_folded(out, "Content-Type", ct_tokens) !>
+
+        let cd_tokens = Array[String]{ disp + ";", "filename=" + quote(ascii_fallback_filename(name)) + ";" }
+        cd_tokens.append_many(rfc2231_tokens("filename", name))
+        write_folded(out, "Content-Disposition", cd_tokens) !>
     } else {
-        write_folded(out, "Content-Type", .{ type + ";", "name=" + quote(name) })
-        write_folded(out, "Content-Disposition", .{ "attachment;", "filename=" + quote(name) })
+        write_folded(out, "Content-Type", .{ type + ";", "name=" + quote(name) }) !>
+        write_folded(out, "Content-Disposition", .{ disp + ";", "filename=" + quote(name) }) !>
     }
-    out.write("Content-Transfer-Encoding: base64\r\n\r\n")
-    write_base64_lines(out, attachment.data)
+    if attachment.content_id.length > 0 {
+        out.write("Content-ID: <" + normalize_content_id(attachment.content_id) + ">\r\n") !>
+    }
+    out.write("Content-Transfer-Encoding: base64\r\n\r\n") !>
+    if attachment.file_path.length > 0 && attachment.data.length == 0 {
+        let stream = fs.stream(attachment.file_path) ! throw .invalid("Cannot read the file '" + attachment.file_path + "'")
+        defer stream.close() _
+        write_base64_reader(out, stream, attachment.file_path) !>
+        return
+    }
+    write_base64_bytes(out, attachment.data) !>
 }
 
 fn check_attachment(attachment: Attachment) !Error {
@@ -211,6 +431,11 @@ fn check_attachment(attachment: Attachment) !Error {
     if name.length == 0 : throw .invalid("An attachment has no filename")
     if name.length > 255 : throw .invalid("The attachment name '" + name.range(0, 40) + "...' is longer than 255 bytes")
     if has_line_break(name) : throw .invalid("An attachment name cannot contain a line break")
+    each name as ch {
+        if ch < 0x20 || ch == 0x7f || ch == '/' || ch == '\\' {
+            throw .invalid("An attachment name cannot contain control characters or path separators")
+        }
+    }
     // Parameters such as `; charset=utf-8` may follow the type
     let type = attachment.content_type
     let ok = type.length == 0 || (type.length <= 200 && type.contains_byte('/'))
@@ -218,6 +443,28 @@ fn check_attachment(attachment: Attachment) !Error {
         if ch < 0x20 || ch > 0x7e : ok = false
     }
     if !ok : throw .invalid("'" + type + "' is not a MIME type")
+    if attachment.content_id.length > 0 : check_content_id(attachment.content_id) !>
+    if attachment.file_path.length > 0 && attachment.data.length == 0 {
+        if !fs.is_file(attachment.file_path) {
+            throw .invalid("Cannot read the file '" + attachment.file_path + "'")
+        }
+    }
+}
+
+fn normalize_content_id(id: String) String {
+    if id.length >= 2 && id[0] == '<' && id[id.length - 1] == '>' {
+        return id.range(1, id.length - 2)
+    }
+    return id
+}
+
+fn check_content_id(id: String) !Error {
+    let inner = normalize_content_id(id)
+    let ok = inner.length >= 1 && inner.length <= 255
+    each inner as ch {
+        if ch <= 0x20 || ch > 0x7e || ch == '<' || ch == '>' : ok = false
+    }
+    if !ok : throw .invalid("'" + id + "' is not a valid Content-ID")
 }
 
 // Headers this package writes itself, which `headers` cannot replace
@@ -226,12 +473,13 @@ global reserved_headers: HashSet[String] (.{
     "content-type", "content-transfer-encoding", "content-disposition"
 })
 
-fn check_header(name: String, value: String) !Error {
+fn check_header(name: String, value: String, has_in_reply_to: bool, has_references: bool) !Error {
     if name.length == 0 || name.length > 76 : throw .invalid("A header name needs 1 to 76 characters")
     each name as ch {
         if ch < 33 || ch > 126 || ch == ':' : throw .invalid("'" + name + "' is not a header name")
     }
-    if reserved_headers.has(name.lower()) {
+    let lower = name.lower()
+    if reserved_headers.has(lower) || (has_in_reply_to && lower == "in-reply-to") || (has_references && lower == "references") {
         throw .invalid("The '" + name + "' header is written by the message itself; use its property instead")
     }
     if has_line_break(value) : throw .invalid("The '" + name + "' header cannot contain a line break")
@@ -245,19 +493,26 @@ fn check_message_id(id: String) !Error {
     if !ok : throw .invalid("'" + id + "' is not a message id; it looks like <id@example.com>")
 }
 
-fn field_address(text: String, field: String) Address !Error {
-    return parse_address(text) ! throw .invalid("In `" + field + "`: " + E.message)
+fn field_address(text: String, field: String, allow_utf8: bool (false)) Address !Error {
+    return parse_address(text, allow_utf8) ! throw .invalid("In `" + field + "`: " + E.message)
 }
 
-fn field_addresses(texts: Array[String], field: String) Array[Address] !Error {
+fn field_addresses(texts: Array[String], field: String, allow_utf8: bool (false)) Array[Address] !Error {
     let result = Array[Address]{}
-    each texts as text : result.append(field_address(text, field) !>)
+    each texts as text : result.append(field_address(text, field, allow_utf8) !>)
     return result
 }
 
-fn add_recipient(result: Array[String], seen: HashSet[String], text: String, field: String) !Error {
-    let address = field_address(text, field) !>
+fn add_recipient(result: Array[String], seen: HashSet[String], text: String, field: String, allow_utf8: bool (false)) !Error {
+    let address = field_address(text, field, allow_utf8) !>
     if seen.insert(address.email.lower()) : result.append(address.email)
+}
+
+fn bytes_to_string(data: local &[u8]) String {
+    if data.length == 0 : return ""
+    let buf = ByteBuffer.new(data.length)
+    buf.write(data)
+    return buf.into_string()
 }
 
 // `=_` never shows up in base64 or quoted-printable, and 128 random bits keep the boundary out

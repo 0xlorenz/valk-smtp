@@ -5,9 +5,9 @@
     /// The address itself, such as `ada@example.com`.
     + email: String
 
-    /// Returns the domain: everything after the `@`.
+    /// Returns the domain: everything after the `@`, or `""` when there is no `@`.
     + fn domain() String {
-        let at = this.email.index_of_byte('@') !? 0
+        let at = this.email.index_of_byte('@') ! return ""
         return this.email.range(at + 1, this.email.length - at - 1)
     }
 }
@@ -15,23 +15,24 @@
 /// Reads an address as it is written in a message: `ada@example.com`, `<ada@example.com>`,
 /// `Ada Lovelace <ada@example.com>` or `"Lovelace, Ada" <ada@example.com>`.
 ///
-/// Throws `invalid` when the text is not one address. The address must be ASCII: a local part
-/// of letters, digits, dots and ``!#$%&'*+-/=?^_`{|}~``, and a domain of letters, digits,
-/// hyphens and dots, or an address literal such as `[192.0.2.1]`. The name may be any text,
-/// except that it cannot hold a line break.
+/// Throws `invalid` when the text is not one address. By default the address must be ASCII: a
+/// local part of letters, digits, dots and ``!#$%&'*+-/=?^_`{|}~``, and a domain of letters,
+/// digits, hyphens and dots, or an address literal such as `[192.0.2.1]`. Pass
+/// `allow_utf8: true` to allow internationalized UTF-8 addresses (`SMTPUTF8`, RFC 6531). The
+/// name may be any text, except that it cannot hold a line break.
 ///
 /// ```valk
 /// let address = smtp.parse_address("Ada <ada@example.com>") ! panic("%{E.message}")
 /// println(address.name)   // Ada
 /// println(address.email)  // ada@example.com
 /// ```
-+ fn parse_address(text: String) Address !Error {
++ fn parse_address(text: String, allow_utf8: bool (false)) Address !Error {
     if has_line_break(text) : throw .invalid("An address cannot contain a line break")
     let value = trim_space(text)
     if value.length == 0 : throw .invalid("The address is empty")
 
     if value[value.length - 1] != '>' {
-        check_email(value) !>
+        check_email(value, allow_utf8) !>
         return Address { email: value }
     }
 
@@ -51,7 +52,7 @@
     }
     if !isset(open) : throw .invalid("'" + text + "' has a '>' without a '<'")
     let email = value.range(open + 1, value.length - open - 2)
-    check_email(email) ! throw .invalid("'" + text + "' is not a valid address: " + E.message)
+    check_email(email, allow_utf8) ! throw .invalid("'" + text + "' is not a valid address: " + E.message)
     let name = trim_space(value.range(0, open))
     if name.length >= 2 && name[0] == '"' && name[name.length - 1] == '"' {
         name = unquote(name.range(1, name.length - 2))
@@ -62,7 +63,8 @@
 }
 
 // Checks the address itself, `local@domain`
-fn check_email(email: String) !Error {
+fn check_email(email: String, allow_utf8: bool (false)) !Error {
+    if email.length > 254 : throw .invalid("'" + email + "' is longer than 254 characters")
     let at = email.index_of_byte('@') ! throw .invalid("'" + email + "' has no '@'")
     let local = email.range(0, at)
     let domain = email.range(at + 1, email.length - at - 1)
@@ -71,8 +73,9 @@ fn check_email(email: String) !Error {
 
     let previous: u8 = '.'
     each local as ch {
-        if ch > 0x7f : throw .invalid("'" + email + "' is not ASCII; internationalized addresses are not supported")
-        if ch == '.' {
+        if ch > 0x7f {
+            if !allow_utf8 : throw .invalid("'" + email + "' is not ASCII; enable SMTPUTF8 for internationalized addresses")
+        } else if ch == '.' {
             if previous == '.' : throw .invalid("'" + email + "' has a '.' in the wrong place")
         } else if !is_atext(ch) {
             throw .invalid("'" + email + "' has a character that is not allowed before the '@'")
@@ -83,6 +86,7 @@ fn check_email(email: String) !Error {
 
     // An address literal: [192.0.2.1] or [IPv6:2001:db8::1]
     if domain[0] == '[' && domain[domain.length - 1] == ']' {
+        if domain.length <= 2 : throw .invalid("'" + email + "' has an empty address literal")
         each domain.range(1, domain.length - 2) as ch {
             let ok = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '.' || ch == ':'
             if !ok : throw .invalid("'" + email + "' has an address literal that is not valid")
@@ -90,19 +94,33 @@ fn check_email(email: String) !Error {
         return
     }
     let label: uint = 0
+    let prev_ch: u8 = 0
     each domain as ch {
-        if ch > 0x7f : throw .invalid("'" + email + "' is not ASCII; internationalized addresses are not supported")
+        if ch > 0x7f {
+            if !allow_utf8 : throw .invalid("'" + email + "' is not ASCII; enable SMTPUTF8 for internationalized addresses")
+            label++
+            if label > 63 : throw .invalid("'" + email + "' has a domain part longer than 63 characters")
+            prev_ch = ch
+            continue
+        }
         if ch == '.' {
             if label == 0 : throw .invalid("'" + email + "' has an empty part in its domain")
+            if prev_ch == '-' : throw .invalid("'" + email + "' has a domain part ending with '-'")
             label = 0
+            prev_ch = ch
             continue
+        }
+        if ch == '-' && label == 0 {
+            throw .invalid("'" + email + "' has a domain part starting with '-'")
         }
         let ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-'
         if !ok : throw .invalid("'" + email + "' has a character that is not allowed in a domain")
         label++
         if label > 63 : throw .invalid("'" + email + "' has a domain part longer than 63 characters")
+        prev_ch = ch
     }
     if label == 0 : throw .invalid("'" + email + "' has an empty part in its domain")
+    if prev_ch == '-' : throw .invalid("'" + email + "' has a domain part ending with '-'")
 }
 
 // The characters of an atom (RFC 5322), which need no quotes
@@ -129,7 +147,7 @@ fn unquote(text: String) String {
         if ch == '\\' && i < text.length : ch = text[i++]
         out.write_byte(ch)
     }
-    return out.to_string()
+    return out.into_string()
 }
 
 // The tokens of one address in a header: the name as words, a quoted-string or encoded-words,
@@ -152,6 +170,7 @@ fn address_tokens(address: Address) Array[String] {
 
 // Whether a name can be written as it is: words of atom characters with single spaces
 fn is_phrase(name: String) bool {
+    if name.length == 0 : return false
     if name[0] == ' ' || name[name.length - 1] == ' ' || name.contains("  ") : return false
     each name as ch {
         if ch != ' ' && !is_atext(ch) : return false

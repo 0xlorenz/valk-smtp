@@ -86,6 +86,17 @@
         }
     }
 
+    /// True when the error came from a temporary SMTP reply (400..499) and may succeed later.
+    + get is_temporary: bool {
+        let code = this.reply_code
+        return code >= 400 && code < 500
+    }
+
+    /// True when the error came from a permanent SMTP reply (500 or higher).
+    + get is_permanent: bool {
+        return this.reply_code >= 500
+    }
+
     + fn to_string() String $auto {
         return this.message
     }
