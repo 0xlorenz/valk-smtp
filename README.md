@@ -5,7 +5,7 @@ SASL login, pipelining, and streaming zero-copy delivery, paired with a MIME mes
 text, HTML, inline images, attachments, threading, and international text. Purely written in Valk,
 with no os-package dependencies.
 
-Requires Valk 0.10.0 or newer.
+Requires Valk 0.11.0 or newer.
 
 ## Install
 
