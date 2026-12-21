@@ -185,7 +185,7 @@ fn address_list_tokens(addresses: Array[Address]) Array[String] {
         let parts = address_tokens(address)
         if index + 1 < addresses.length {
             let last = parts.length - 1
-            parts.set(last, (parts.get(last) !? "") + ",") _
+            parts.set(last, (parts.get(last) ! "") + ",") _
         }
         tokens.append_many(parts)
     }

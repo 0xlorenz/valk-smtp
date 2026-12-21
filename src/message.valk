@@ -396,7 +396,7 @@ fn write_attachment(out: StreamWriter, attachment: Attachment) !Error {
         let words = encoded_words(name)
         let ct_tokens = Array[String]{ type + ";" }
         if words.length == 1 {
-            ct_tokens.append("name=\"" + (words.get(0) !? "") + "\"")
+            ct_tokens.append("name=\"" + (words.get(0) ! "") + "\"")
         } else {
             each words as word, index {
                 if index == 0 : ct_tokens.append("name=\"" + word)
@@ -526,8 +526,8 @@ fn new_boundary() String {
 + fn format_date(date: time.DateTime) String {
     let days = Array[String]{ "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun" }
     let months = Array[String]{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" }
-    let day = days.get(date.day_of_week() - 1) !? "Mon"
-    let month = months.get(date.month() - 1) !? "Jan"
+    let day = days.get(date.day_of_week() - 1) ! "Mon"
+    let month = months.get(date.month() - 1) ! "Jan"
     let offset = date.utc_offset()
     let sign = offset < 0 ? " -" : " +"
     let minutes = (offset < 0 ? -offset : offset) / 60

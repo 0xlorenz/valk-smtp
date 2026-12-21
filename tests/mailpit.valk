@@ -21,7 +21,7 @@ fn mailpit_cert() String {
 }
 
 fn skip_mailpit() bool {
-    return (core.getenv("SKIP_MAILPIT") !? "") == "1"
+    return (core.getenv("SKIP_MAILPIT") ! "") == "1"
 }
 
 // Whether both servers answer. The tests that need them return early when they do not, and
@@ -331,7 +331,7 @@ test "Mailpit: streaming file attachment and send_stream with null sender" {
     let received = mailpit_message(MAILPIT_API, token)
     assert(received["Attachments"].length == 1)
     assert(received["Attachments"][0]["FileName"].string == "cert.pem")
-    assert(mailpit_part(MAILPIT_API, received, received["Attachments"][0]["PartID"].string) == (fs.read(test_cert()) !? ""))
+    assert(mailpit_part(MAILPIT_API, received, received["Attachments"][0]["PartID"].string) == (fs.read(test_cert()) ! ""))
 
     let received2 = mailpit_message(MAILPIT_API, token2)
     assert(received2["Subject"].string == "Bounce " + token2)

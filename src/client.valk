@@ -137,7 +137,7 @@ class Reply {
         if greeting.code != 220 {
             throw .connect("The server refused the connection: " + greeting.text(), greeting.code, greeting.text())
         }
-        this.greeting = greeting.lines.get(0) !? ""
+        this.greeting = greeting.lines.get(0) ! ""
         this.hello() !>
 
         if config.security == Security.starttls || config.security == Security.starttls_optional {
@@ -202,11 +202,11 @@ class Reply {
         if reply.code == 250 {
             each reply.lines as line, index {
                 if index == 0 : continue // the server's own name
-                let split = line.index_of_byte(' ') !? line.length
+                let split = line.index_of_byte(' ') ! line.length
                 let keyword = line.range(0, split).upper()
                 let params = split < line.length ? line.range(split + 1, line.length - split - 1) : ""
                 // Old servers also write `AUTH=PLAIN LOGIN`
-                let equals = keyword.index_of_byte('=') !? 0
+                let equals = keyword.index_of_byte('=') ! 0
                 if equals > 0 {
                     params = line.range(equals + 1, line.length - equals - 1)
                     keyword = keyword.range(0, equals)
@@ -263,7 +263,7 @@ class Reply {
         } else if method == AuthMethod.cram_md5 {
             reply = this.command("AUTH CRAM-MD5") !>
             if reply.code == 334 {
-                let raw_challenge = reply.lines.get(0) !? ""
+                let raw_challenge = reply.lines.get(0) ! ""
                 let challenge = crypto.base64_decode(raw_challenge) ! {
                     this.drop()
                     throw .protocol("The server sent an invalid CRAM-MD5 challenge", reply.code, reply.text())
@@ -356,7 +356,7 @@ class Reply {
         // Pre-check SIZE limit against disk file sizes before starting the mail transaction.
         let size_limit: uint = 0
         if this.extensions.has("SIZE") {
-            size_limit = (this.extensions.get("SIZE") !? "").to_uint() !? 0
+            size_limit = (this.extensions.get("SIZE") ! "").to_uint() ! 0
         }
         if size_limit > 0 {
             let min_size: uint = message.text.length + message.html.length
@@ -466,7 +466,7 @@ class Reply {
     fn send_envelope(sender_email: String, addresses: Array[String], wire_size: uint, use_8bit: bool, use_smtputf8: bool) !Error {
         let mail = "MAIL FROM:<" + sender_email + ">"
         if this.extensions.has("SIZE") {
-            let limit = (this.extensions.get("SIZE") !? "").to_uint() !? 0
+            let limit = (this.extensions.get("SIZE") ! "").to_uint() ! 0
             if limit > 0 && wire_size > limit {
                 throw .rejected("The message is %{wire_size} bytes and the server accepts at most %{limit}", 0, "")
             }
@@ -521,7 +521,7 @@ class Reply {
         batch.write("\r\n")
         let i: uint = 0
         while i < first_count {
-            let addr = addresses.get(i) !? ""
+            let addr = addresses.get(i) ! ""
             let line = "RCPT TO:<" + addr + ">"
             this.log_debug("C: " + line)
             batch.write(line)
@@ -553,7 +553,7 @@ class Reply {
         }
         i = 0
         while i < first_count {
-            let addr = addresses.get(i) !? ""
+            let addr = addresses.get(i) ! ""
             let r = this.read_reply() !>
             if r.code == 421 : throw .closed("The server is closing the connection: " + r.text(), r.code, r.text())
             if r.code != 250 && r.code != 251 && !isset(first_err) {
@@ -583,7 +583,7 @@ class Reply {
             let more = ByteBuffer.new(count * 48)
             let j: uint = 0
             while j < count {
-                let addr = addresses.get(offset + j) !? ""
+                let addr = addresses.get(offset + j) ! ""
                 let line = "RCPT TO:<" + addr + ">"
                 this.log_debug("C: " + line)
                 more.write(line)
@@ -593,7 +593,7 @@ class Reply {
             this.write(more) !>
             j = 0
             while j < count {
-                let addr = addresses.get(offset + j) !? ""
+                let addr = addresses.get(offset + j) ! ""
                 let r = this.read_reply() !>
                 if r.code == 421 : throw .closed("The server is closing the connection: " + r.text(), r.code, r.text())
                 if r.code != 250 && r.code != 251 && !isset(first_err) {

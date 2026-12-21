@@ -95,21 +95,22 @@ class LineSource {
 }
 
 fn server_context(require_client_certificate: bool) ?atomic net.SslServerContext {
-    @unsafe
     let context: atomic net.SslServerContext = net.SslServerContext.new(test_cert(), test_key()) ! return null
     if require_client_certificate {
         // The test certificate is its own authority
-        if SSL_CTX_load_verify_locations(context.ctx.@cast(ptr), test_cert().data_cstring, null) != 1 : return null
-        SSL_CTX_set_verify(context.ctx.@cast(ptr), 3, null) // SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT
+        @unsafe {
+            if SSL_CTX_load_verify_locations(context.ctx.@cast(ptr), test_cert().data_cstring, null) != 1 : return null
+            SSL_CTX_set_verify(context.ctx.@cast(ptr), 3, null) // SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT
+        }
     }
     return context
 }
 
 fn accept_tls(fake: FakeServer, con: net.TcpConnection) bool {
-    let context = server_context(fake.require_client_certificate) ?! return false
+    let context = server_context(fake.require_client_certificate) ?? return false
     con.ssl_accept(context, 5000) ! return false
     let ssl = con.ssl
-    if isset(ssl) : fake.client_certificate = ssl.peer_certificate_sha256() !? ""
+    if isset(ssl) : fake.client_certificate = ssl.peer_certificate_sha256() ! ""
     return true
 }
 
@@ -136,7 +137,7 @@ fn serve(fake: FakeServer) String {
     let have_mail = false
     let have_rcpt = false
     while true {
-        let raw = source.next() ?! break
+        let raw = source.next() ?? break
         if !raw.ends_with("\r\n") : fake.bare_newline = true
         let line = raw.rtrim("\n").rtrim("\r")
         fake.lines.append("C: " + line)
@@ -167,49 +168,49 @@ fn serve(fake: FakeServer) String {
             source = LineSource { con: con }
         } else if command == "AUTH PLAIN" {
             fake.say(con, "334 ")
-            let creds = source.next() ?! break
+            let creds = source.next() ?? break
             fake.lines.append("C: " + creds.rtrim("\n").rtrim("\r"))
             fake.say(con, fake.auth_ok ? "235 2.7.0 Authentication successful" : "535 5.7.8 Error: authentication failed")
         } else if command.starts_with("AUTH PLAIN ") {
             fake.say(con, fake.auth_ok ? "235 2.7.0 Authentication successful" : "535 5.7.8 Error: authentication failed")
         } else if command == "AUTH LOGIN" {
             fake.say(con, "334 VXNlcm5hbWU6")
-            let user = source.next() ?! break
+            let user = source.next() ?? break
             fake.lines.append("C: " + user.rtrim("\n").rtrim("\r"))
             fake.say(con, "334 UGFzc3dvcmQ6")
-            let pass = source.next() ?! break
+            let pass = source.next() ?? break
             fake.lines.append("C: " + pass.rtrim("\n").rtrim("\r"))
             fake.say(con, fake.auth_ok ? "235 2.7.0 Authentication successful" : "535 5.7.8 Error: authentication failed")
         } else if command == "AUTH CRAM-MD5" {
             fake.say(con, "334 " + crypto.base64_encode(fake.cram_challenge))
-            let resp = source.next() ?! break
+            let resp = source.next() ?? break
             fake.lines.append("C: " + resp.rtrim("\n").rtrim("\r"))
             fake.say(con, fake.auth_ok ? "235 2.7.0 Authentication successful" : "535 5.7.8 Error: authentication failed")
         } else if command == "AUTH XOAUTH2" || command.starts_with("AUTH XOAUTH2 ") {
             if command == "AUTH XOAUTH2" {
                 fake.say(con, "334 ")
-                let tok = source.next() ?! break
+                let tok = source.next() ?? break
                 fake.lines.append("C: " + tok.rtrim("\n").rtrim("\r"))
             }
             if fake.auth_ok {
                 fake.say(con, "235 2.7.0 Authentication successful")
             } else {
                 fake.say(con, "334 " + fake.oauth_error_challenge)
-                let ack = source.next() ?! break
+                let ack = source.next() ?? break
                 fake.lines.append("C: " + ack.rtrim("\n").rtrim("\r"))
                 fake.say(con, "535 5.7.8 Error: authentication failed")
             }
         } else if command == "AUTH OAUTHBEARER" || command.starts_with("AUTH OAUTHBEARER ") {
             if command == "AUTH OAUTHBEARER" {
                 fake.say(con, "334 ")
-                let tok = source.next() ?! break
+                let tok = source.next() ?? break
                 fake.lines.append("C: " + tok.rtrim("\n").rtrim("\r"))
             }
             if fake.auth_ok {
                 fake.say(con, "235 2.7.0 Authentication successful")
             } else {
                 fake.say(con, "334 " + fake.oauth_error_challenge)
-                let ack = source.next() ?! break
+                let ack = source.next() ?? break
                 fake.lines.append("C: " + ack.rtrim("\n").rtrim("\r"))
                 fake.say(con, "535 5.7.8 Error: authentication failed")
             }
@@ -241,7 +242,7 @@ fn serve(fake: FakeServer) String {
             let raw_data = ByteBuffer.new()
             let data = ByteBuffer.new()
             while true {
-                let data_line = source.next() ?! return "the client left during DATA"
+                let data_line = source.next() ?? return "the client left during DATA"
                 raw_data.write(data_line)
                 if !data_line.ends_with("\r\n") : fake.bare_newline = true
                 if data_line == ".\r\n" : break

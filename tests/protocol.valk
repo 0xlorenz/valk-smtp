@@ -21,7 +21,7 @@ test "Protocol: one message" {
     let client = smtp.connect_with(fake_config(fake)) ! { println(E.message) assert(false) return }
     assert(client.greeting == "fake.test ESMTP ready")
     assert(client.has_extension("size"))
-    assert((client.extensions.get("AUTH") !? "") == "PLAIN LOGIN")
+    assert((client.extensions.get("AUTH") ! "") == "PLAIN LOGIN")
     assert(!client.tls_active)
     assert(!client.authenticated)
 
@@ -31,7 +31,7 @@ test "Protocol: one message" {
     assert(client.closed)
     assert(await running == "ok")
 
-    let size = fake.raw_messages.get(0) !? ""
+    let size = fake.raw_messages.get(0) ! ""
     let expected = "S: 220 fake.test ESMTP ready
 C: EHLO client.test
 S: 250-fake.test
@@ -57,7 +57,7 @@ S: 221 2.0.0 Bye"
     assert(!fake.bare_newline)
 
     // Bcc gets the message but is nowhere in it
-    let data = fake.messages.get(0) !? ""
+    let data = fake.messages.get(0) ! ""
     assert(data.contains("\r\nTo: bob@example.com\r\n"))
     assert(data.contains("\r\nCc: Cid <cid@example.com>\r\n"))
     assert(!data.contains("dan@example.com"))
@@ -78,12 +78,12 @@ test "Protocol: several messages over one connection" {
 
     let commands = Array[String]{}
     each fake.lines as line {
-        if line.starts_with("C: ") : commands.append(line.range(3, line.length - 3).split(" ").get(0) !? "")
+        if line.starts_with("C: ") : commands.append(line.range(3, line.length - 3).split(" ").get(0) ! "")
     }
     // After a completed DATA transaction, no redundant RSET is sent before the next MAIL FROM
     assert(commands.join(" ") == "EHLO MAIL RCPT DATA <message> MAIL RCPT DATA <message> QUIT")
     assert(fake.messages.length == 2)
-    assert((fake.messages.get(1) !? "").contains("Subject: Two"))
+    assert((fake.messages.get(1) ! "").contains("Subject: Two"))
 }
 
 test "Protocol: dot-stuffing and the end of DATA" {
@@ -96,11 +96,11 @@ test "Protocol: dot-stuffing and the end of DATA" {
     client.close()
     assert(await running == "ok")
 
-    let raw = fake.raw_messages.get(0) !? ""
+    let raw = fake.raw_messages.get(0) ! ""
     assert(raw.contains("\r\n..starts with a dot\r\n...two dots\r\n..\r\nlast line\r\n.\r\n"))
     assert(raw.ends_with("\r\nlast line\r\n.\r\n"))
     // What arrives is the text again, with CRLF line breaks
-    let data = fake.messages.get(0) !? ""
+    let data = fake.messages.get(0) ! ""
     assert(data.ends_with("\r\n\r\n.starts with a dot\r\n..two dots\r\n.\r\nlast line\r\n"))
     assert(!fake.bare_newline)
 }
@@ -118,7 +118,7 @@ test "Protocol: send_raw fixes line breaks and stuffs dots" {
     assert(fake.transcript().contains("C: MAIL FROM:<bounce@example.com> SIZE="))
     assert(fake.transcript().contains("C: RCPT TO:<x@example.com>\n"))
     assert(fake.transcript().contains("C: RCPT TO:<y@example.com>\n"))
-    assert((fake.raw_messages.get(0) !? "") == "Subject: raw\r\n\r\nline one\r\n..\r\nline two\r\n..\r\nend\r\n.\r\n")
+    assert((fake.raw_messages.get(0) ! "") == "Subject: raw\r\n\r\nline one\r\n..\r\nline two\r\n..\r\nend\r\n.\r\n")
     assert(!fake.bare_newline)
 }
 
@@ -195,9 +195,9 @@ test "Protocol: multi-line EHLO extensions" {
     assert(client.extensions.length == 5)
     assert(client.has_extension("PIPELINING"))
     assert(client.has_extension("smtputf8"))
-    assert((client.extensions.get("SIZE") !? "") == "20")
+    assert((client.extensions.get("SIZE") ! "") == "20")
     // `AUTH=` is the old spelling; the proper line wins
-    assert((client.extensions.get("AUTH") !? "") == "PLAIN XOAUTH2")
+    assert((client.extensions.get("AUTH") ! "") == "PLAIN XOAUTH2")
 
     // SIZE 20 is less than any message
     client.send(simple_message()) ! {
@@ -479,8 +479,8 @@ test "Protocol: send_raw_bytes and send_stream handle chunk-boundary CRLF and do
     assert(await running == "ok")
     assert(fake.raw_messages.length == 2)
     let expected_raw = "Subject: stream\r\n\r\n..dot1\r\n...dot2\r\n..\r\nlone-cr\r\n..after-cr\r\nlone-lf\r\nend\r\n.\r\n"
-    assert((fake.raw_messages.get(0) !? "") == expected_raw)
-    assert((fake.raw_messages.get(1) !? "") == expected_raw)
+    assert((fake.raw_messages.get(0) ! "") == expected_raw)
+    assert((fake.raw_messages.get(1) ! "") == expected_raw)
     assert(!fake.bare_newline)
 }
 
@@ -508,7 +508,7 @@ test "Protocol: send with streaming file attachment and SIZE pre-check" {
     client2.close()
     assert(await run2 == "ok")
     assert(fake2.messages.length == 1)
-    assert((fake2.messages.get(0) !? "").contains("filename=\"cert.pem\""))
+    assert((fake2.messages.get(0) ! "").contains("filename=\"cert.pem\""))
 }
 
 test "Protocol: SMTPUTF8 and 8BITMIME negotiation" {
