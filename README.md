@@ -235,3 +235,7 @@ checks the sources and `make docs` regenerates the API documentation. Override t
 - Cryptographic message signing (DKIM, S/MIME): DKIM typically belongs to the sending relay.
 - Delivering straight to the recipient's server by its MX record: send through a relay or a
   mail provider.
+
+## License
+
+[MIT](LICENSE).
