@@ -1,6 +1,7 @@
 use smtp
 use valk.crypto
 use valk.net
+use valk.sync
 
 // A scripted SMTP server that runs in the test process. It serves one connection, answers the
 // way its settings say, and records both sides of the conversation, so a test can assert the
@@ -37,7 +38,13 @@ class FakeServer {
     reject: Array[String] (.{}) // recipients answered with 550
     mail_reply: String ("250 2.1.0 Ok")
     data_reply: String ("250 2.0.0 Ok: queued as FAKE1")
+    vrfy_reply: String ("250 2.1.5 Ada <ada@example.com>")
     after_starttls: String ("") // sent right behind the STARTTLS reply, before the handshake
+    // Multi-connection & failure injection knobs (for Pool tests)
+    fail_data_count: uint (0) // first N DATA replies return fail_data_reply instead of data_reply
+    fail_data_reply: String ("451 4.3.0 Temporary local problem")
+    drop_after_messages: uint (0) // drop connection immediately after N messages (0 = never)
+    connections_accepted: uint (0)
     // What it saw
     lines: Array[String] (.{})
     messages: Array[String] (.{}) // the DATA of each message, dots unstuffed
@@ -117,6 +124,32 @@ fn accept_tls(fake: FakeServer, con: net.TcpConnection) bool {
 // Serves one connection and returns "ok", or what went wrong
 fn serve(fake: FakeServer) String {
     let con = fake.listener.accept(5000) ! return "accept failed"
+    fake.connections_accepted++
+    return serve_connection(fake, con)
+}
+
+// Serves up to `count` connections concurrently (each in its own coroutine) and waits for all.
+fn serve_many(fake: FakeServer, count: uint) uint {
+    let wg = sync.WaitGroup.new() ! panic("wg init failed")
+    let ok_box = Array[uint]{ 0 }
+    let i: uint = 0
+    while i < count {
+        let con = fake.listener.accept(5000) ! break
+        fake.connections_accepted++
+        wg.add(1)
+        co fn(f: FakeServer, c: net.TcpConnection, w: sync.WaitGroup, ok: Array[uint]) {
+            if serve_connection(f, c) == "ok" {
+                ok.set(0, (ok.get(0) ! 0) + 1) _
+            }
+            w.done()
+        }(fake, con, wg, ok_box)
+        i++
+    }
+    wg.wait() _
+    return ok_box.get(0) ! 0
+}
+
+fn serve_connection(fake: FakeServer, con: net.TcpConnection) String {
     if fake.implicit_tls && !accept_tls(fake, con) : return "TLS handshake failed"
     let source = LineSource { con: con }
     // No greeting at all: wait for the client to give up
@@ -136,6 +169,7 @@ fn serve(fake: FakeServer) String {
 
     let have_mail = false
     let have_rcpt = false
+    let conn_msgs: uint = 0
     while true {
         let raw = source.next() ?? break
         if !raw.ends_with("\r\n") : fake.bare_newline = true
@@ -214,6 +248,15 @@ fn serve(fake: FakeServer) String {
                 fake.lines.append("C: " + ack.rtrim("\n").rtrim("\r"))
                 fake.say(con, "535 5.7.8 Error: authentication failed")
             }
+        } else if command == "AUTH EXTERNAL" || command.starts_with("AUTH EXTERNAL ") {
+            if command == "AUTH EXTERNAL" {
+                fake.say(con, "334 ")
+                let tok = source.next() ?? break
+                fake.lines.append("C: " + tok.rtrim("\n").rtrim("\r"))
+            }
+            fake.say(con, fake.auth_ok ? "235 2.7.0 Authentication successful" : "535 5.7.8 Error: authentication failed")
+        } else if command.starts_with("VRFY ") {
+            fake.say(con, fake.vrfy_reply)
         } else if command.starts_with("MAIL FROM:") {
             have_mail = fake.mail_reply.starts_with("250")
             have_rcpt = false
@@ -255,7 +298,16 @@ fn serve(fake: FakeServer) String {
             fake.messages.append(data.to_string())
             fake.raw_messages.append(raw_data.to_string())
             fake.lines.append("C: <message>")
-            fake.say(con, fake.data_reply)
+            if fake.fail_data_count > 0 {
+                fake.fail_data_count--
+                fake.say(con, fake.fail_data_reply)
+            } else {
+                fake.say(con, fake.data_reply)
+                conn_msgs++
+                if fake.drop_after_messages > 0 && conn_msgs >= fake.drop_after_messages {
+                    break
+                }
+            }
         } else if command == "RSET" {
             have_mail = false
             have_rcpt = false

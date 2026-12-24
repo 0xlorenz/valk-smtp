@@ -88,6 +88,18 @@ value MAX_COMMAND_LINE (512)
     return client.send(message) !>
 }
 
+/// Per-message outcome returned by `Client.send_many` and `Pool.send_many`.
++ class SendResult {
+    /// Zero-based index of the message in the input batch.
+    + index: uint
+    /// True when the server accepted the message.
+    + ok: bool
+    /// The server's reply text when `ok` is true.
+    + reply: String ("")
+    /// The error when `ok` is false.
+    + error: ?Error (null)
+}
+
 // One reply: a three digit code and its lines, without the code
 class Reply {
     code: uint
@@ -159,7 +171,7 @@ class Reply {
             }
         }
 
-        if config.username.length > 0 : this.login() !>
+        if config.username.length > 0 || config.auth == AuthMethod.external : this.login() !>
     }
 
     fn start_tls() !Error {
@@ -303,6 +315,22 @@ class Reply {
                 // RFC 7628 Section 3.2: acknowledge error challenge with base64(%x01) = "AQ=="
                 reply = this.command("AQ==", "<oauthbearer error ack>") !>
             }
+        } else if method == AuthMethod.external {
+            if has_line_break(config.username) || has_nul(config.username) {
+                throw .invalid("Username cannot contain NUL or line breaks for AUTH EXTERNAL")
+            }
+            // Per RFC 4954 Section 4: empty initial response MUST be sent as "="
+            let token = config.username.length > 0 ? crypto.base64_encode(config.username) : "="
+            let shown = config.username.length > 0 ? "AUTH EXTERNAL <credentials>" : "AUTH EXTERNAL ="
+            if 14 + token.length + 2 <= MAX_COMMAND_LINE {
+                reply = this.command("AUTH EXTERNAL " + token, shown) !>
+            } else {
+                reply = this.command("AUTH EXTERNAL") !>
+                if reply.code == 334 {
+                    let step_token = config.username.length > 0 ? token : ""
+                    reply = this.command(step_token, "<credentials>") !>
+                }
+            }
         }
         if reply.code != 235 {
             throw .auth("The server did not accept the login: " + reply.text(), reply.code, reply.text())
@@ -326,7 +354,8 @@ class Reply {
     /// without altering the message's `From`, `To` or `Cc` headers.
     ///
     /// Pass `""` or `"<>"` as `envelope_from` for an RFC 5321 null reverse-path (`MAIL FROM:<>`).
-    + fn send_with_envelope(envelope_from: String, recipients: Array[String], message: Message) String !Error {
+    /// Pass `dsn` to override `message.dsn` with RFC 3461 delivery status notification options.
+    + fn send_with_envelope(envelope_from: String, recipients: Array[String], message: Message, dsn: ?DsnOptions (null)) String !Error {
         if this.closed : throw .closed("The connection is closed", 0, "")
         let allow_utf8 = message.smtputf8 || this.extensions.has("SMTPUTF8")
         let sender_email, sender_utf8 = parse_envelope_from(envelope_from, allow_utf8) !>
@@ -345,11 +374,15 @@ class Reply {
             throw .invalid("The server does not advertise SMTPUTF8 for non-ASCII addresses")
         }
 
+        let effective_dsn = dsn ?? message.dsn
+        let effective_8bit = message.allow_8bit && this.extensions.has("8BITMIME")
+        let signer = message.dkim ?? this.config.dkim
+
         if !message.has_streaming_attachments() {
-            let buf = ByteBuffer.new(1024 + message.text.length + message.html.length)
-            message.render_into(buf) !>
+            let buf = ByteBuffer.new(1024 + message.text.length + message.html.length + message.calendar.length)
+            message.render_into_with(buf, effective_8bit, signer) !>
             let use_8bit = has_non_ascii(buf)
-            return this.send_bytes_validated(sender_email, addresses, buf, use_8bit, use_smtputf8) !>
+            return this.send_bytes_validated(sender_email, addresses, buf, use_8bit, use_smtputf8, effective_dsn) !>
         }
 
         // Stream directly from disk -> MIME -> dot-stuffing -> socket in O(1) memory.
@@ -359,7 +392,7 @@ class Reply {
             size_limit = (this.extensions.get("SIZE") ! "").to_uint() ! 0
         }
         if size_limit > 0 {
-            let min_size: uint = message.text.length + message.html.length
+            let min_size: uint = message.text.length + message.html.length + message.calendar.length
             each message.attachments as att {
                 if att.file_path.length > 0 && att.data.length == 0 {
                     let fsize = fs.size(att.file_path) ! throw .invalid("Cannot read the file '" + att.file_path + "'")
@@ -372,11 +405,11 @@ class Reply {
                 }
             }
         }
-        let use_8bit = message.allow_8bit && (has_non_ascii(message.text) || has_non_ascii(message.html))
+        let use_8bit = effective_8bit && (has_non_ascii(message.text) || has_non_ascii(message.html) || has_non_ascii(message.calendar))
         message.validate() !>
-        this.send_envelope(sender_email, addresses, 0, use_8bit, use_smtputf8) !>
+        this.send_envelope(sender_email, addresses, 0, use_8bit, use_smtputf8, effective_dsn) !>
         let dot_writer = DotStuffingWriter { client: this }
-        message.render_into(dot_writer) ! {
+        message.render_into_with(dot_writer, effective_8bit, signer) ! {
             // Once DATA 354 has been accepted, a failure mid-stream cannot abort cleanly
             this.drop()
             throw E
@@ -386,20 +419,42 @@ class Reply {
         return this.finish_data() !>
     }
 
+    /// Sends a batch of messages in sequence over this connection, returning one `SendResult` per
+    /// message so a single invalid message or refused recipient does not abort the rest of the batch.
+    + fn send_many(messages: Array[Message]) Array[SendResult] {
+        let results = Array[SendResult].new(messages.length)
+        each messages as message, index {
+            if this.closed {
+                results.append(SendResult {
+                    index: index
+                    ok: false
+                    error: .closed("The connection is closed", 0, "")
+                })
+                continue
+            }
+            let reply = this.send(message) ! {
+                results.append(SendResult { index: index, ok: false, error: E })
+                continue
+            }
+            results.append(SendResult { index: index, ok: true, reply: reply })
+        }
+        return results
+    }
+
     /// Sends a message that is already rendered, with an envelope of its own: `from` is where
     /// bounces go (pass `""` or `"<>"` for the RFC 5321 null reverse-path `MAIL FROM:<>`), and
     /// `recipients` is who receives it, whatever the headers in `data` say.
     ///
     /// Line breaks in `data` are sent as CRLF, and lines that start with a dot are escaped.
-    + fn send_raw(from: String, recipients: Array[String], data: String) String !Error {
-        return this.send_raw_bytes(from, recipients, data) !>
+    + fn send_raw(from: String, recipients: Array[String], data: String, dsn: ?DsnOptions (null)) String !Error {
+        return this.send_raw_bytes(from, recipients, data, dsn) !>
     }
 
     /// Zero-copy counterpart of `send_raw` accepting a byte slice `local &[u8]` and streaming
     /// directly onto the socket through a fixed-size dot-stuffing buffer without copying `data`.
     ///
     /// Pass `""` or `"<>"` as `from` for an RFC 5321 null reverse-path (`MAIL FROM:<>`).
-    + fn send_raw_bytes(from: String, recipients: Array[String], data: local &[u8]) String !Error {
+    + fn send_raw_bytes(from: String, recipients: Array[String], data: local &[u8], dsn: ?DsnOptions (null)) String !Error {
         if this.closed : throw .closed("The connection is closed", 0, "")
         let allow_utf8 = this.extensions.has("SMTPUTF8")
         let sender_email, sender_utf8 = parse_envelope_from(from, allow_utf8) !>
@@ -412,7 +467,7 @@ class Reply {
             addresses.append(parsed.email)
         }
         let use_8bit = has_non_ascii(data)
-        return this.send_bytes_validated(sender_email, addresses, data, use_8bit, use_smtputf8) !>
+        return this.send_bytes_validated(sender_email, addresses, data, use_8bit, use_smtputf8, dsn) !>
     }
 
     /// Streams a rendered message from `reader` directly onto the socket through a fixed-size
@@ -421,7 +476,7 @@ class Reply {
     /// Pass `size > 0` when the wire size is known so the server's `SIZE` limit is checked and
     /// advertised on `MAIL FROM`; pass `0` when unknown. Pass `""` or `"<>"` as `from` for a
     /// null reverse-path (`MAIL FROM:<>`).
-    + fn send_stream(from: String, recipients: Array[String], reader: io.Reader, size: uint (0)) String !Error {
+    + fn send_stream(from: String, recipients: Array[String], reader: io.Reader, size: uint (0), dsn: ?DsnOptions (null)) String !Error {
         if this.closed : throw .closed("The connection is closed", 0, "")
         let allow_utf8 = this.extensions.has("SMTPUTF8")
         let sender_email, sender_utf8 = parse_envelope_from(from, allow_utf8) !>
@@ -434,7 +489,7 @@ class Reply {
             addresses.append(parsed.email)
         }
 
-        this.send_envelope(sender_email, addresses, size, false, use_smtputf8) !>
+        this.send_envelope(sender_email, addresses, size, false, use_smtputf8, dsn) !>
         let dot_writer = DotStuffingWriter { client: this }
         let chunk: [u8 x 16384] = @undefined
         while true {
@@ -451,9 +506,9 @@ class Reply {
         return this.finish_data() !>
     }
 
-    fn send_bytes_validated(sender_email: String, addresses: Array[String], data: local &[u8], use_8bit: bool, use_smtputf8: bool) String !Error {
+    fn send_bytes_validated(sender_email: String, addresses: Array[String], data: local &[u8], use_8bit: bool, use_smtputf8: bool, dsn: ?DsnOptions) String !Error {
         let wire_size = stuffed_size(data)
-        this.send_envelope(sender_email, addresses, wire_size, use_8bit, use_smtputf8) !>
+        this.send_envelope(sender_email, addresses, wire_size, use_8bit, use_smtputf8, dsn) !>
         this.log_debug("C: <%{wire_size} bytes of message>")
         let dot_writer = DotStuffingWriter { client: this }
         dot_writer.feed(data) !>
@@ -463,7 +518,18 @@ class Reply {
 
     // Performs [optional RSET], MAIL FROM, RCPT TO..., and DATA (pipelined per RFC 2920 when
     // the server advertises PIPELINING and config.pipelining is enabled).
-    fn send_envelope(sender_email: String, addresses: Array[String], wire_size: uint, use_8bit: bool, use_smtputf8: bool) !Error {
+    fn send_envelope(sender_email: String, addresses: Array[String], wire_size: uint, use_8bit: bool, use_smtputf8: bool, dsn: ?DsnOptions) !Error {
+        let mail_dsn = ""
+        let rcpt_dsn = ""
+        if isset(dsn) && dsn.is_active() {
+            if !this.extensions.has("DSN") {
+                throw .invalid("The server does not advertise DSN")
+            }
+            let m_params, r_params = format_dsn_params(dsn) !>
+            mail_dsn = m_params
+            rcpt_dsn = r_params
+        }
+
         let mail = "MAIL FROM:<" + sender_email + ">"
         if this.extensions.has("SIZE") {
             let limit = (this.extensions.get("SIZE") ! "").to_uint() ! 0
@@ -474,9 +540,10 @@ class Reply {
         }
         if use_8bit && this.extensions.has("8BITMIME") : mail += " BODY=8BITMIME"
         if use_smtputf8 : mail += " SMTPUTF8"
+        if mail_dsn.length > 0 : mail += mail_dsn
 
         if this.config.pipelining && this.extensions.has("PIPELINING") {
-            this.send_envelope_pipelined(sender_email, mail, addresses) !>
+            this.send_envelope_pipelined(sender_email, mail, addresses, rcpt_dsn) !>
             return
         }
 
@@ -492,7 +559,7 @@ class Reply {
             throw .sender("The server refused the sender <" + sender_email + ">: " + reply.text(), reply.code, reply.text())
         }
         each addresses as address {
-            reply = this.command("RCPT TO:<" + address + ">") !>
+            reply = this.command("RCPT TO:<" + address + ">" + rcpt_dsn) !>
             if reply.code != 250 && reply.code != 251 {
                 throw .recipient("The server refused the recipient <" + address + ">: " + reply.text(), reply.code, reply.text(), address)
             }
@@ -503,7 +570,7 @@ class Reply {
         }
     }
 
-    fn send_envelope_pipelined(sender_email: String, mail: String, addresses: Array[String]) !Error {
+    fn send_envelope_pipelined(sender_email: String, mail: String, addresses: Array[String], rcpt_dsn: String) !Error {
         // Pipeline DATA together with MAIL+RCPT when there is only 1 recipient; for multiple
         // recipients, verify all RCPT replies before sending DATA so a single refused recipient
         // never triggers partial delivery.
@@ -522,7 +589,7 @@ class Reply {
         let i: uint = 0
         while i < first_count {
             let addr = addresses.get(i) ! ""
-            let line = "RCPT TO:<" + addr + ">"
+            let line = "RCPT TO:<" + addr + ">" + rcpt_dsn
             this.log_debug("C: " + line)
             batch.write(line)
             batch.write("\r\n")
@@ -584,7 +651,7 @@ class Reply {
             let j: uint = 0
             while j < count {
                 let addr = addresses.get(offset + j) ! ""
-                let line = "RCPT TO:<" + addr + ">"
+                let line = "RCPT TO:<" + addr + ">" + rcpt_dsn
                 this.log_debug("C: " + line)
                 more.write(line)
                 more.write("\r\n")
@@ -641,6 +708,21 @@ class Reply {
         if this.closed : return false
         let reply = this.command("NOOP") ! return false
         return reply.code == 250
+    }
+
+    /// Sends `VRFY` (RFC 5321 Section 3.5.1) for `address` and returns the server's reply text
+    /// on 250, 251, or 252.
+    + fn verify(address: local &[u8]) String !Error {
+        if address.length == 0 || address.length > 255 || has_line_break(address) || has_nul(address) {
+            throw .invalid("VRFY address is empty, too long, or contains invalid characters")
+        }
+        let target = address.to_string()
+        let reply = this.command("VRFY " + target) !>
+        if reply.code == 250 || reply.code == 251 || reply.code == 252 : return reply.text()
+        if reply.code == 550 || reply.code == 551 || reply.code == 553 {
+            throw .recipient("VRFY rejected '" + target + "': " + reply.text(), reply.code, reply.text(), target)
+        }
+        throw .rejected("The server refused VRFY: " + reply.text(), reply.code, reply.text())
     }
 
     /// Returns whether the server announced an extension, such as `SMTPUTF8` or `PIPELINING`.
@@ -928,6 +1010,56 @@ fn parse_envelope_from(from: String, allow_utf8: bool) (String, bool) !Error {
     if trimmed.length == 0 || trimmed == "<>" : return ("", false)
     let sender = parse_address(from, allow_utf8) !>
     return (sender.email, has_non_ascii(sender.email))
+}
+
+// Validates and formats RFC 3461 DSN parameters for MAIL FROM and RCPT TO.
+fn format_dsn_params(dsn: DsnOptions) (String, String) !Error {
+    if dsn.notify_never && (dsn.notify_success || dsn.notify_failure || dsn.notify_delay) {
+        throw .invalid("DSN `notify_never` cannot be combined with `notify_success`, `notify_failure` or `notify_delay`")
+    }
+    let mail = ""
+    if dsn.ret == DsnReturn.full : mail += " RET=FULL"
+    else if dsn.ret == DsnReturn.hdrs : mail += " RET=HDRS"
+
+    if dsn.envid.length > 0 {
+        if has_line_break(dsn.envid) || has_nul(dsn.envid) {
+            throw .invalid("DSN `envid` cannot contain NUL or line breaks")
+        }
+        let encoded = xtext_encode(dsn.envid)
+        if encoded.length > 100 : throw .invalid("DSN `envid` exceeds RFC 3461's 100-byte xtext limit")
+        mail += " ENVID=" + encoded
+    }
+
+    let rcpt = ""
+    if dsn.notify_never {
+        rcpt += " NOTIFY=NEVER"
+    } else if dsn.notify_success || dsn.notify_failure || dsn.notify_delay {
+        let parts = Array[String]{}
+        if dsn.notify_success : parts.append("SUCCESS")
+        if dsn.notify_failure : parts.append("FAILURE")
+        if dsn.notify_delay : parts.append("DELAY")
+        rcpt += " NOTIFY=" + parts.join(",")
+    }
+
+    if dsn.orcpt.length > 0 {
+        if has_line_break(dsn.orcpt) || has_nul(dsn.orcpt) {
+            throw .invalid("DSN `orcpt` cannot contain NUL or line breaks")
+        }
+        let semi = dsn.orcpt.index_of_byte(';') ! 0
+        if semi > 0 {
+            let addr_type = dsn.orcpt.range(0, semi)
+            let addr_val = dsn.orcpt.range(semi + 1, dsn.orcpt.length - semi - 1)
+            if addr_val.length == 0 : throw .invalid("DSN `orcpt` has an empty address after ';'")
+            each addr_type as ch {
+                let ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-'
+                if !ok : throw .invalid("DSN `orcpt` has an invalid address type")
+            }
+            rcpt += " ORCPT=" + addr_type + ";" + xtext_encode(addr_val)
+        } else {
+            rcpt += " ORCPT=rfc822;" + xtext_encode(dsn.orcpt)
+        }
+    }
+    return (mail, rcpt)
 }
 
 fn is_digit(ch: u8) bool {

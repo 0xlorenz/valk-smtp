@@ -2,6 +2,18 @@ use valk.fs
 use valk.io
 use valk.time
 
+/// Message importance / priority level (`Importance` and `X-Priority` headers).
++ enum Priority {
+    /// Do not emit priority headers. The default.
+    none
+    /// High priority (`Importance: high`, `X-Priority: 1`).
+    high
+    /// Normal priority (`Importance: normal`, `X-Priority: 3`).
+    normal
+    /// Low priority (`Importance: low`, `X-Priority: 5`).
+    low
+}
+
 /// A file sent along with a message.
 + class Attachment {
     /// The name the file is shown and saved under.
@@ -58,6 +70,11 @@ use valk.time
     /// The HTML body. With `text` as well, the message carries both and the mail client
     /// shows the one it prefers.
     + html: String ("")
+    /// Optional iCalendar (`VCALENDAR`) invite body emitted as a `text/calendar` alternative
+    /// part (RFC 5545 / RFC 6047).
+    + calendar: String ("")
+    /// iCalendar `METHOD` parameter for `calendar` (such as `"REQUEST"`, `"CANCEL"`, or `"REPLY"`).
+    + calendar_method: String ("REQUEST")
     /// More headers, such as `List-Unsubscribe` or `X-Priority`, by name. The headers this
     /// class writes itself cannot be set here.
     + headers: Map[String] (.{})
@@ -73,12 +90,24 @@ use valk.time
     /// Optional `References` message ids, such as `.{ "<root@example.com>", "<prev@example.com>" }`,
     /// for email threading.
     + references: Array[String] (.{})
+    /// Optional priority level (`Importance` and `X-Priority` headers).
+    + priority: Priority (Priority.none)
+    /// Optional `List-Unsubscribe` header value (e.g. `"<https://example.com/unsub>, <mailto:unsub@example.com>"`).
+    + list_unsubscribe: String ("")
+    /// When true (with `list_unsubscribe` set), also emits `List-Unsubscribe-Post: List-Unsubscribe=One-Click` (RFC 8058).
+    + list_unsubscribe_one_click: bool (false)
+    /// RFC 2047 encoding used for non-ASCII header values (`base64`, `quoted_printable`, or `auto`).
+    + header_encoding: HeaderEncoding (HeaderEncoding.base64)
     /// Allows internationalized UTF-8 email addresses (`SMTPUTF8`, RFC 6531). Sending such a
     /// message requires the server to advertise `SMTPUTF8`.
     + smtputf8: bool (false)
     /// Allows sending UTF-8 text bodies as `8bit` instead of quoted-printable/base64 when all
     /// lines fit within 998 bytes. `Client.send` negotiates `BODY=8BITMIME` when advertised.
     + allow_8bit: bool (false)
+    /// Optional Delivery Status Notification options (RFC 3461) used by `Client.send`.
+    + dsn: ?DsnOptions (null)
+    /// Optional DKIM signer; when set, `render()` and `render_into()` prepend a valid `DKIM-Signature` header.
+    + dkim: ?DkimSigner (null)
 
     /// Adds a file with its name, MIME type and bytes.
     + fn attach(filename: String, content_type: String, data: String) {
@@ -187,7 +216,7 @@ use valk.time
     /// valid, or a header holds a line break, which could otherwise smuggle in headers of its
     /// own.
     + fn render() String !Error {
-        let estimate: uint = 1024 + this.text.length + this.html.length
+        let estimate: uint = 1024 + this.text.length + this.html.length + this.calendar.length
         each this.attachments as attachment {
             if attachment.data.length > 0 {
                 estimate += base64_lines_wire_size(attachment.data.length) + 256
@@ -205,13 +234,71 @@ use valk.time
     /// bodies and attachments in fixed-size chunks (including streaming `file_path` attachments
     /// from disk) without allocating full-message copies.
     + fn render_into(out: io.Writer) uint !Error {
+        return this.render_into_with(out, this.allow_8bit, this.dkim) !>
+    }
+
+    fn render_into_with(out: io.Writer, allow_8bit: bool, signer: ?DkimSigner) uint !Error {
+        let validated = this.prepare_render() !>
+
+        // Unsigned fast path: single streaming pass directly into `out`
+        if !isset(signer) {
+            let writer = StreamWriter.new(out)
+            let layout = MimeLayout.new()
+            this.write_headers(writer, validated) !>
+            this.write_body_with_headers(writer, allow_8bit, layout) !>
+            writer.flush() !>
+            return writer.total
+        }
+
+        // DKIM-signed without streaming disk files: render once to ByteBuffer, sign, write out
+        if !this.has_streaming_attachments() {
+            let estimate: uint = 1024 + this.text.length + this.html.length + this.calendar.length
+            each this.attachments as att {
+                if att.data.length > 0 : estimate += base64_lines_wire_size(att.data.length) + 256
+            }
+            let raw = ByteBuffer.new(estimate)
+            let raw_w = StreamWriter.new(raw)
+            let layout = MimeLayout.new()
+            this.write_headers(raw_w, validated) !>
+            this.write_body_with_headers(raw_w, allow_8bit, layout) !>
+            raw_w.flush() !>
+            return signer.sign_into(raw, out) !>
+        }
+
+        // DKIM-signed with streaming disk attachments: O(1)-memory two-pass with fixed boundaries
+        let layout = MimeLayout.new()
+        let hdr_buf = ByteBuffer.new(1024)
+        let hdr_w = StreamWriter.new(hdr_buf)
+        this.write_headers(hdr_w, validated) !>
+        let body_mode = this.write_root_mime_headers(hdr_w, allow_8bit, layout) !>
+        hdr_w.flush() !>
+
+        // Pass 1: hash body in O(1) memory
+        let body_hasher = DkimBodyHasher.new(signer.body_canon)
+        let hash_w = StreamWriter.new(body_hasher)
+        this.write_root_mime_body(hash_w, allow_8bit, layout, body_mode) !>
+        hash_w.flush() !>
+        let bh = body_hasher.finish_base64()
+        let sig_hdr = signer.sign_headers_with_bh(hdr_buf, bh) !>
+
+        // Pass 2: stream DKIM-Signature + headers + body directly into `out`
+        let sw = StreamWriter.new(out)
+        sw.write(sig_hdr) !>
+        sw.write(hdr_buf) !>
+        sw.write("\r\n") !>
+        this.write_root_mime_body(sw, allow_8bit, layout, body_mode) !>
+        sw.flush() !>
+        return sw.total
+    }
+
+    fn prepare_render() ValidatedMessage !Error {
         if trim_space(this.from).length == 0 : throw .invalid("The message has no sender in `from`")
         let from = field_address(this.from, "from", this.smtputf8) !>
         let to = field_addresses(this.to, "to", this.smtputf8) !>
         let cc = field_addresses(this.cc, "cc", this.smtputf8) !>
         let bcc = field_addresses(this.bcc, "bcc", this.smtputf8) !>
         if to.length + cc.length + bcc.length == 0 : throw .invalid("The message has no recipients in `to`, `cc` or `bcc`")
-        if has_line_break(this.subject) : throw .invalid("The subject cannot contain a line break")
+        if has_line_break(this.subject) || has_nul(this.subject) : throw .invalid("The subject cannot contain a line break or NUL byte")
 
         let reply_to: ?Address = null
         if trim_space(this.reply_to).length > 0 {
@@ -228,21 +315,51 @@ use valk.time
         if this.in_reply_to.length > 0 : check_message_id(this.in_reply_to) !>
         each this.references as ref_id : check_message_id(ref_id) !>
 
+        if this.list_unsubscribe.length > 0 {
+            if has_line_break(this.list_unsubscribe) || has_nul(this.list_unsubscribe) {
+                throw .invalid("`list_unsubscribe` cannot contain a line break or NUL byte")
+            }
+        } else if this.list_unsubscribe_one_click {
+            throw .invalid("`list_unsubscribe_one_click` requires `list_unsubscribe` to be set")
+        }
+
+        if this.calendar.length > 0 : check_calendar_method(this.calendar_method) !>
+
+        let has_priority = this.priority != Priority.none
+        let has_unsub = this.list_unsubscribe.length > 0
         each this.headers as value, name {
-            check_header(name, value, this.in_reply_to.length > 0, this.references.length > 0) !>
+            check_header(name, value, this.in_reply_to.length > 0, this.references.length > 0, has_priority, has_unsub, this.list_unsubscribe_one_click) !>
         }
         each this.attachments as attachment : check_attachment(attachment) !>
 
-        let writer = StreamWriter { out: out }
+        return ValidatedMessage { from: from, to: to, cc: cc, reply_to: reply_to }
+    }
+
+    fn validate() !Error {
+        this.prepare_render() !>
+    }
+
+    fn has_streaming_attachments() bool {
+        each this.attachments as attachment {
+            if attachment.file_path.length > 0 && attachment.data.length == 0 : return true
+        }
+        return false
+    }
+
+    fn write_headers(writer: StreamWriter, v: ValidatedMessage) !Error {
+        let enc = this.header_encoding
         let date = this.date ?? time.DateTime.now()
+        let date_buf: [u8 x 31] = @undefined
+        format_date_in(date, &date_buf)
         writer.write("Date: ") !>
-        writer.write(format_date(date)) !>
+        writer.write(&date_buf) !>
         writer.write("\r\n") !>
-        write_folded(writer, "From", address_tokens(from)) !>
-        if to.length > 0 : write_folded(writer, "To", address_list_tokens(to)) !>
-        if cc.length > 0 : write_folded(writer, "Cc", address_list_tokens(cc)) !>
-        if isset(reply_to) : write_folded(writer, "Reply-To", address_tokens(reply_to)) !>
-        if this.subject.length > 0 : write_folded(writer, "Subject", text_tokens(this.subject)) !>
+        write_folded(writer, "From", address_tokens(v.from, enc)) !>
+        if v.to.length > 0 : write_folded(writer, "To", address_list_tokens(v.to, enc)) !>
+        if v.cc.length > 0 : write_folded(writer, "Cc", address_list_tokens(v.cc, enc)) !>
+        let reply_to = v.reply_to
+        if isset(reply_to) : write_folded(writer, "Reply-To", address_tokens(reply_to, enc)) !>
+        if this.subject.length > 0 : write_folded(writer, "Subject", text_tokens(this.subject, enc)) !>
 
         writer.write("Message-ID: ") !>
         writer.write(this.message_id) !>
@@ -255,135 +372,241 @@ use valk.time
         if this.references.length > 0 {
             write_folded(writer, "References", this.references) !>
         }
-
+        if this.priority == Priority.high {
+            writer.write("Importance: high\r\nX-Priority: 1\r\n") !>
+        } else if this.priority == Priority.normal {
+            writer.write("Importance: normal\r\nX-Priority: 3\r\n") !>
+        } else if this.priority == Priority.low {
+            writer.write("Importance: low\r\nX-Priority: 5\r\n") !>
+        }
+        if this.list_unsubscribe.length > 0 {
+            write_folded(writer, "List-Unsubscribe", text_tokens(this.list_unsubscribe, enc)) !>
+        }
+        if this.list_unsubscribe_one_click {
+            writer.write("List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n") !>
+        }
         each this.headers as value, name {
-            write_folded(writer, name, text_tokens(value)) !>
+            write_folded(writer, name, text_tokens(value, enc)) !>
         }
         writer.write("MIME-Version: 1.0\r\n") !>
-        this.write_body(writer) !>
-        writer.flush() !>
-        return writer.total
     }
 
-    fn validate() !Error {
-        if trim_space(this.from).length == 0 : throw .invalid("The message has no sender in `from`")
-        field_address(this.from, "from", this.smtputf8) !>
-        let to = field_addresses(this.to, "to", this.smtputf8) !>
-        let cc = field_addresses(this.cc, "cc", this.smtputf8) !>
-        let bcc = field_addresses(this.bcc, "bcc", this.smtputf8) !>
-        if to.length + cc.length + bcc.length == 0 : throw .invalid("The message has no recipients in `to`, `cc` or `bcc`")
-        if has_line_break(this.subject) : throw .invalid("The subject cannot contain a line break")
-        if trim_space(this.reply_to).length > 0 : field_address(this.reply_to, "reply_to", this.smtputf8) !>
-        if this.message_id.length > 0 : check_message_id(this.message_id) !>
-        if this.in_reply_to.length > 0 : check_message_id(this.in_reply_to) !>
-        each this.references as ref_id : check_message_id(ref_id) !>
-        each this.headers as value, name {
-            check_header(name, value, this.in_reply_to.length > 0, this.references.length > 0) !>
-        }
-        each this.attachments as attachment : check_attachment(attachment) !>
+    // Writes root MIME headers + CRLF + body in one call
+    fn write_body_with_headers(out: StreamWriter, allow_8bit: bool, layout: MimeLayout) !Error {
+        let mode = this.write_root_mime_headers(out, allow_8bit, layout) !>
+        out.write("\r\n") !>
+        this.write_root_mime_body(out, allow_8bit, layout, mode) !>
     }
 
-    fn has_streaming_attachments() bool {
-        each this.attachments as attachment {
-            if attachment.file_path.length > 0 && attachment.data.length == 0 : return true
-        }
-        return false
-    }
-
-    // Everything from the Content-Type of the message on
-    fn write_body(out: StreamWriter) !Error {
+    fn split_attachments() (Array[Attachment], Array[Attachment]) {
         let regular = Array[Attachment]{}
         let inlines = Array[Attachment]{}
         each this.attachments as attachment {
             if attachment.inline : inlines.append(attachment)
             else : regular.append(attachment)
         }
-
         // Inline attachments without an HTML body fall back into multipart/mixed
         if inlines.length > 0 && this.html.length == 0 {
             each inlines as attachment : regular.append(attachment)
             inlines = .{}
         }
-
-        if regular.length == 0 {
-            this.write_content(out, false, inlines) !>
-            return
-        }
-
-        let boundary = new_boundary()
-        out.write("Content-Type: multipart/mixed; boundary=\"" + boundary + "\"\r\n\r\n") !>
-        if this.text.length > 0 || this.html.length > 0 {
-            out.write("--" + boundary + "\r\n") !>
-            this.write_content(out, true, inlines) !>
-        }
-        each regular as attachment {
-            out.write("--" + boundary + "\r\n") !>
-            write_attachment(out, attachment) !>
-        }
-        out.write("--" + boundary + "--\r\n") !>
+        return (regular, inlines)
     }
 
-    // The text and HTML bodies (plus optional inline parts wrapped with HTML in multipart/related)
-    fn write_content(out: StreamWriter, in_multipart: bool, inlines: Array[Attachment]) !Error {
-        if this.text.length > 0 && this.html.length > 0 {
-            let boundary = new_boundary()
-            out.write("Content-Type: multipart/alternative; boundary=\"" + boundary + "\"\r\n\r\n") !>
-            out.write("--" + boundary + "\r\n") !>
-            write_text_part(out, "text/plain", this.text, true, this.allow_8bit) !>
-            out.write("--" + boundary + "\r\n") !>
-            this.write_html_part(out, true, inlines) !>
-            out.write("--" + boundary + "--\r\n") !>
+    fn alt_part_count() uint {
+        let count: uint = 0
+        if this.text.length > 0 : count++
+        if this.html.length > 0 : count++
+        if this.calendar.length > 0 : count++
+        return count
+    }
+
+    // Writes the top-level Content-Type / Content-Transfer-Encoding headers (without the trailing blank line)
+    fn write_root_mime_headers(out: StreamWriter, allow_8bit: bool, layout: MimeLayout) RootMimeMode !Error {
+        let regular, inlines = this.split_attachments()
+        if regular.length > 0 {
+            out.write("Content-Type: multipart/mixed; boundary=\"" + layout.mixed + "\"\r\n") !>
+            return RootMimeMode { kind: ROOT_MIXED, regular: regular, inlines: inlines }
+        }
+        if this.alt_part_count() >= 2 {
+            out.write("Content-Type: multipart/alternative; boundary=\"" + layout.alt + "\"\r\n") !>
+            return RootMimeMode { kind: ROOT_ALT, regular: regular, inlines: inlines }
+        }
+        if this.html.length > 0 {
+            if inlines.length > 0 {
+                out.write("Content-Type: multipart/related; boundary=\"" + layout.rel + "\"\r\n") !>
+                return RootMimeMode { kind: ROOT_RELATED, regular: regular, inlines: inlines }
+            }
+            let stats = analyze_text(this.html)
+            write_text_part_headers(out, "text/html", "", stats, allow_8bit) !>
+            return RootMimeMode { kind: ROOT_HTML, stats: stats, regular: regular, inlines: inlines }
+        }
+        if this.calendar.length > 0 {
+            let stats = analyze_text(this.calendar)
+            write_text_part_headers(out, "text/calendar", "; method=" + this.calendar_method, stats, allow_8bit) !>
+            return RootMimeMode { kind: ROOT_CALENDAR, stats: stats, regular: regular, inlines: inlines }
+        }
+        let stats = analyze_text(this.text)
+        write_text_part_headers(out, "text/plain", "", stats, allow_8bit) !>
+        return RootMimeMode { kind: ROOT_TEXT, stats: stats, regular: regular, inlines: inlines }
+    }
+
+    // Writes the top-level body (after the header/body blank line)
+    fn write_root_mime_body(out: StreamWriter, allow_8bit: bool, layout: MimeLayout, mode: RootMimeMode) !Error {
+        if mode.kind == ROOT_MIXED {
+            if this.alt_part_count() > 0 {
+                out.write("--" + layout.mixed + "\r\n") !>
+                this.write_content(out, true, mode.inlines, allow_8bit, layout) !>
+            }
+            each mode.regular as attachment {
+                out.write("--" + layout.mixed + "\r\n") !>
+                write_attachment(out, attachment) !>
+            }
+            out.write("--" + layout.mixed + "--\r\n") !>
+            return
+        }
+        if mode.kind == ROOT_ALT {
+            this.write_alt_body(out, mode.inlines, allow_8bit, layout) !>
+            return
+        }
+        if mode.kind == ROOT_RELATED {
+            this.write_related_body(out, mode.inlines, allow_8bit, layout) !>
+            return
+        }
+        if mode.kind == ROOT_HTML {
+            write_text_part_body(out, this.html, mode.stats, false, allow_8bit) !>
+            return
+        }
+        if mode.kind == ROOT_CALENDAR {
+            write_text_part_body(out, this.calendar, mode.stats, false, allow_8bit) !>
+            return
+        }
+        write_text_part_body(out, this.text, mode.stats, false, allow_8bit) !>
+    }
+
+    // The text, HTML (plus inline parts) and optional calendar parts inside a multipart/mixed
+    fn write_content(out: StreamWriter, in_multipart: bool, inlines: Array[Attachment], allow_8bit: bool, layout: MimeLayout) !Error {
+        if this.alt_part_count() >= 2 {
+            out.write("Content-Type: multipart/alternative; boundary=\"" + layout.alt + "\"\r\n\r\n") !>
+            this.write_alt_body(out, inlines, allow_8bit, layout) !>
             return
         }
         if this.html.length > 0 {
-            this.write_html_part(out, in_multipart, inlines) !>
+            this.write_html_part(out, in_multipart, inlines, allow_8bit, layout) !>
             return
         }
-        write_text_part(out, "text/plain", this.text, in_multipart, this.allow_8bit) !>
+        if this.calendar.length > 0 {
+            write_text_part(out, "text/calendar", "; method=" + this.calendar_method, this.calendar, in_multipart, allow_8bit) !>
+            return
+        }
+        write_text_part(out, "text/plain", "", this.text, in_multipart, allow_8bit) !>
     }
 
-    fn write_html_part(out: StreamWriter, in_multipart: bool, inlines: Array[Attachment]) !Error {
+    fn write_alt_body(out: StreamWriter, inlines: Array[Attachment], allow_8bit: bool, layout: MimeLayout) !Error {
+        if this.text.length > 0 {
+            out.write("--" + layout.alt + "\r\n") !>
+            write_text_part(out, "text/plain", "", this.text, true, allow_8bit) !>
+        }
+        if this.html.length > 0 {
+            out.write("--" + layout.alt + "\r\n") !>
+            this.write_html_part(out, true, inlines, allow_8bit, layout) !>
+        }
+        if this.calendar.length > 0 {
+            out.write("--" + layout.alt + "\r\n") !>
+            write_text_part(out, "text/calendar", "; method=" + this.calendar_method, this.calendar, true, allow_8bit) !>
+        }
+        out.write("--" + layout.alt + "--\r\n") !>
+    }
+
+    fn write_html_part(out: StreamWriter, in_multipart: bool, inlines: Array[Attachment], allow_8bit: bool, layout: MimeLayout) !Error {
         if inlines.length == 0 {
-            write_text_part(out, "text/html", this.html, in_multipart, this.allow_8bit) !>
+            write_text_part(out, "text/html", "", this.html, in_multipart, allow_8bit) !>
             return
         }
-        let boundary = new_boundary()
-        out.write("Content-Type: multipart/related; boundary=\"" + boundary + "\"\r\n\r\n") !>
-        out.write("--" + boundary + "\r\n") !>
-        write_text_part(out, "text/html", this.html, true, this.allow_8bit) !>
+        out.write("Content-Type: multipart/related; boundary=\"" + layout.rel + "\"\r\n\r\n") !>
+        this.write_related_body(out, inlines, allow_8bit, layout) !>
+    }
+
+    fn write_related_body(out: StreamWriter, inlines: Array[Attachment], allow_8bit: bool, layout: MimeLayout) !Error {
+        out.write("--" + layout.rel + "\r\n") !>
+        write_text_part(out, "text/html", "", this.html, true, allow_8bit) !>
         each inlines as attachment {
-            out.write("--" + boundary + "\r\n") !>
+            out.write("--" + layout.rel + "\r\n") !>
             write_attachment(out, attachment) !>
         }
-        out.write("--" + boundary + "--\r\n") !>
+        out.write("--" + layout.rel + "--\r\n") !>
     }
 }
 
-// Headers and body of one text part. Inside a multipart the CRLF before the next boundary
-// belongs to that boundary, so one is always added there.
-fn write_text_part(out: StreamWriter, type: String, content: String, in_multipart: bool, allow_8bit: bool) !Error {
-    let stats = analyze_text(content)
-    out.write("Content-Type: " + type + "; charset=utf-8\r\n") !>
-    if stats.is_7bit {
-        out.write("Content-Transfer-Encoding: 7bit\r\n\r\n") !>
-        write_normalized_text(out, content) !>
-        if in_multipart || !stats.ends_with_newline : out.write("\r\n") !>
-        return
+value ROOT_TEXT (0)
+value ROOT_HTML (1)
+value ROOT_CALENDAR (2)
+value ROOT_RELATED (3)
+value ROOT_ALT (4)
+value ROOT_MIXED (5)
+
+class ValidatedMessage {
+    from: Address
+    to: Array[Address]
+    cc: Array[Address]
+    reply_to: ?Address
+}
+
+class MimeLayout {
+    mixed: String
+    alt: String
+    rel: String
+
+    static fn new() MimeLayout {
+        return MimeLayout {
+            mixed: new_boundary()
+            alt: new_boundary()
+            rel: new_boundary()
+        }
     }
-    if allow_8bit && stats.is_8bit_safe {
-        out.write("Content-Transfer-Encoding: 8bit\r\n\r\n") !>
+}
+
+class RootMimeMode {
+    kind: uint
+    stats: TextStats (TextStats { is_7bit: true, is_8bit_safe: true, mostly_8bit: false, ends_with_newline: false })
+    regular: Array[Attachment] (.{})
+    inlines: Array[Attachment] (.{})
+}
+
+fn write_text_part_headers(out: StreamWriter, type: String, extra_params: String, stats: TextStats, allow_8bit: bool) !Error {
+    out.write("Content-Type: " + type + "; charset=utf-8" + extra_params + "\r\n") !>
+    if stats.is_7bit {
+        out.write("Content-Transfer-Encoding: 7bit\r\n") !>
+    } else if allow_8bit && stats.is_8bit_safe {
+        out.write("Content-Transfer-Encoding: 8bit\r\n") !>
+    } else if stats.mostly_8bit {
+        out.write("Content-Transfer-Encoding: base64\r\n") !>
+    } else {
+        out.write("Content-Transfer-Encoding: quoted-printable\r\n") !>
+    }
+}
+
+fn write_text_part_body(out: StreamWriter, content: String, stats: TextStats, in_multipart: bool, allow_8bit: bool) !Error {
+    if stats.is_7bit || (allow_8bit && stats.is_8bit_safe) {
         write_normalized_text(out, content) !>
         if in_multipart || !stats.ends_with_newline : out.write("\r\n") !>
         return
     }
     if stats.mostly_8bit {
-        out.write("Content-Transfer-Encoding: base64\r\n\r\n") !>
         write_base64_normalized_text(out, content) !>
         return
     }
-    out.write("Content-Transfer-Encoding: quoted-printable\r\n\r\n") !>
     write_quoted_printable(out, content) !>
     if in_multipart || !stats.ends_with_newline : out.write("\r\n") !>
+}
+
+// Headers and body of one text part. Inside a multipart the CRLF before the next boundary
+// belongs to that boundary, so one is always added there.
+fn write_text_part(out: StreamWriter, type: String, extra_params: String, content: String, in_multipart: bool, allow_8bit: bool) !Error {
+    let stats = analyze_text(content)
+    write_text_part_headers(out, type, extra_params, stats, allow_8bit) !>
+    out.write("\r\n") !>
+    write_text_part_body(out, content, stats, in_multipart, allow_8bit) !>
 }
 
 fn write_attachment(out: StreamWriter, attachment: Attachment) !Error {
@@ -467,29 +690,64 @@ fn check_content_id(id: String) !Error {
     if !ok : throw .invalid("'" + id + "' is not a valid Content-ID")
 }
 
-// Headers this package writes itself, which `headers` cannot replace
-global reserved_headers: HashSet[String] (.{
-    "from", "to", "cc", "bcc", "reply-to", "subject", "date", "message-id", "mime-version",
-    "content-type", "content-transfer-encoding", "content-disposition"
-})
+fn check_calendar_method(method: String) !Error {
+    if method.length == 0 || method.length > 32 : throw .invalid("'" + method + "' is not a valid calendar method")
+    each method as ch {
+        let ok = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-'
+        if !ok : throw .invalid("'" + method + "' is not a valid calendar method")
+    }
+}
 
-fn check_header(name: String, value: String, has_in_reply_to: bool, has_references: bool) !Error {
+// Zero-allocation check for headers written by `Message` itself
+fn is_reserved_header(name: local &[u8]) bool {
+    return eq_ignore_ascii_case(name, "from")
+        || eq_ignore_ascii_case(name, "to")
+        || eq_ignore_ascii_case(name, "cc")
+        || eq_ignore_ascii_case(name, "bcc")
+        || eq_ignore_ascii_case(name, "reply-to")
+        || eq_ignore_ascii_case(name, "subject")
+        || eq_ignore_ascii_case(name, "date")
+        || eq_ignore_ascii_case(name, "message-id")
+        || eq_ignore_ascii_case(name, "mime-version")
+        || eq_ignore_ascii_case(name, "content-type")
+        || eq_ignore_ascii_case(name, "content-transfer-encoding")
+        || eq_ignore_ascii_case(name, "content-disposition")
+}
+
+fn check_header(name: String, value: String, has_in_reply_to: bool, has_references: bool, has_priority: bool, has_unsub: bool, has_unsub_post: bool) !Error {
     if name.length == 0 || name.length > 76 : throw .invalid("A header name needs 1 to 76 characters")
     each name as ch {
         if ch < 33 || ch > 126 || ch == ':' : throw .invalid("'" + name + "' is not a header name")
     }
-    let lower = name.lower()
-    if reserved_headers.has(lower) || (has_in_reply_to && lower == "in-reply-to") || (has_references && lower == "references") {
+    let conflict = is_reserved_header(name)
+        || (has_in_reply_to && eq_ignore_ascii_case(name, "in-reply-to"))
+        || (has_references && eq_ignore_ascii_case(name, "references"))
+        || (has_priority && (eq_ignore_ascii_case(name, "importance") || eq_ignore_ascii_case(name, "x-priority")))
+        || (has_unsub && eq_ignore_ascii_case(name, "list-unsubscribe"))
+        || (has_unsub_post && eq_ignore_ascii_case(name, "list-unsubscribe-post"))
+    if conflict {
         throw .invalid("The '" + name + "' header is written by the message itself; use its property instead")
     }
-    if has_line_break(value) : throw .invalid("The '" + name + "' header cannot contain a line break")
+    if has_line_break(value) || has_nul(value) : throw .invalid("The '" + name + "' header cannot contain a line break or NUL byte")
 }
 
 fn check_message_id(id: String) !Error {
-    let ok = id.length > 2 && id.length < 900 && id[0] == '<' && id[id.length - 1] == '>' && id.contains_byte('@')
-    each id as ch {
-        if ch <= 0x20 || ch > 0x7e : ok = false
+    let ok = id.length > 4 && id.length < 900 && id[0] == '<' && id[id.length - 1] == '>'
+    let at_pos: ?uint = null
+    let i: uint = 1
+    while ok && i + 1 < id.length {
+        let ch = id[i]
+        if ch <= 0x20 || ch > 0x7e || ch == '<' || ch == '>' {
+            ok = false
+            break
+        }
+        if ch == '@' {
+            if isset(at_pos) : ok = false
+            else : at_pos = i
+        }
+        i++
     }
+    if !isset(at_pos) || at_pos <= 1 || at_pos + 2 >= id.length : ok = false
     if !ok : throw .invalid("'" + id + "' is not a message id; it looks like <id@example.com>")
 }
 
@@ -519,21 +777,4 @@ fn bytes_to_string(data: local &[u8]) String {
 // of plain text
 fn new_boundary() String {
     return "=_" + random_hex(16)
-}
-
-/// The date as RFC 5322 writes it, such as `Tue, 22 Sep 2026 14:07:09 +0000`, with the offset
-/// of the zone the date is in.
-+ fn format_date(date: time.DateTime) String {
-    let days = Array[String]{ "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun" }
-    let months = Array[String]{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" }
-    let day = days.get(date.day_of_week() - 1) ! "Mon"
-    let month = months.get(date.month() - 1) ! "Jan"
-    let offset = date.utc_offset()
-    let sign = offset < 0 ? " -" : " +"
-    let minutes = (offset < 0 ? -offset : offset) / 60
-    return day + ", " + date.format("d ") + month + date.format(" Y H:i:s") + sign + two_digits(minutes / 60) + two_digits(minutes % 60)
-}
-
-fn two_digits(value: int) String {
-    return (value < 10 ? "0" : "") + value
 }

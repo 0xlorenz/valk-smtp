@@ -1,11 +1,12 @@
 # valk-smtp
 
-Sending email from [Valk](https://valk-lang.dev): an SMTP client with STARTTLS, TLS, OAuth2 and
-SASL login, pipelining, and streaming zero-copy delivery, paired with a MIME message builder for
-text, HTML, inline images, attachments, threading, and international text. Purely written in Valk,
-with no os-package dependencies.
+Sending email from [Valk](https://valk-lang.dev): an SMTP client with STARTTLS, TLS, mTLS,
+OAuth2, SASL (`PLAIN`, `LOGIN`, `CRAM-MD5`, `XOAUTH2`, `OAUTHBEARER`, `EXTERNAL`), pipelining,
+DSN, connection pooling with retries, DKIM signing, and streaming zero-copy delivery, paired with a
+MIME message builder for text, HTML, inline images, calendar invites, attachments, threading, and
+international text. Purely written in Valk, with no os-package dependencies.
 
-Requires Valk 0.11.0 or newer.
+Requires Valk 0.12.0 or newer.
 
 ## Install
 
@@ -60,15 +61,17 @@ What `render()` / `render_into()` does for you, and `send` calls it:
 
 - `Date`, `Message-ID` and `MIME-Version` are added. The id is made up once and kept in
   `message.message_id`, so a retry sends the same id; set `date` or `message_id` to choose them.
-- Email threading headers are supported via `in_reply_to` and `references`.
-- `text` and `html` together become a `multipart/alternative`; inline `embed*` parts wrap `html`
-  in `multipart/related` with `Content-Disposition: inline` and `Content-ID`; regular attachments
-  wrap the message in `multipart/mixed`, each file in base64.
-- A subject, header or name outside ASCII is written as RFC 2047 encoded-words, and a non-ASCII
-  attachment name as RFC 2231 (with continuations when long) plus an RFC 6266 ASCII fallback. A
-  body outside ASCII or with long lines goes as quoted-printable, or base64 when it is mostly
-  non-ASCII, with `charset=utf-8` (or `8bit` when `allow_8bit: true` and the server supports
-  `8BITMIME`).
+- Email threading (`in_reply_to`, `references`), priority (`priority`), and one-click unsubscribe
+  (`list_unsubscribe`, `list_unsubscribe_one_click`, RFC 8058) headers are supported natively.
+- `text`, `html`, and optional `calendar` (`text/calendar; method=REQUEST`, RFC 5545 / RFC 6047)
+  become a `multipart/alternative`; inline `embed*` parts wrap `html` in `multipart/related` with
+  `Content-Disposition: inline` and `Content-ID`; regular attachments wrap the message in
+  `multipart/mixed`, each file in base64.
+- A subject, header or name outside ASCII is written as RFC 2047 encoded-words (B-encoding by
+  default, or `header_encoding: .quoted_printable` / `.auto`), and a non-ASCII attachment name as
+  RFC 2231 (with continuations when long) plus an RFC 6266 ASCII fallback. A body outside ASCII or
+  with long lines goes as quoted-printable, or base64 when it is mostly non-ASCII, with
+  `charset=utf-8` (or `8bit` when `allow_8bit: true` and the server supports `8BITMIME`).
 - Line breaks become CRLF, long headers are folded, and no line is longer than 998 characters.
   A body that is the whole message ends with a line break, since that is how SMTP ends it.
 - Bcc recipients get the message through the envelope and are never written in it.
@@ -81,6 +84,39 @@ More headers go in `headers`, by name: `message.headers.set("List-Unsubscribe", 
 The ones the message writes itself (`From`, `Subject`, `Content-Type`, ...) are set through
 their properties instead. `message.render()` returns the whole message as text, for a look at
 what goes out or to store it.
+
+## Connection Pool & Retries
+
+For production services sending concurrent or high-volume mail, `smtp.pool(config, options)`
+manages a coroutine-safe pool of reusable SMTP connections with idle eviction, `NOOP` health
+checks, connection lifetime and per-connection message limits, transparent reconnect on stale
+connections, and exponential-backoff retries on transient 4xx or network errors:
+
+```rust
+let pool = smtp.pool(config, smtp.PoolConfig {
+    max_connections: 8
+    max_idle: 4
+    idle_timeout_ms: 60000
+    max_retries: 2
+})
+defer pool.close()
+
+pool.send(message) ! panic("Not sent: %{E.message}")
+let results = pool.send_many(messages)
+```
+
+## DKIM Signing
+
+`smtp.DkimSigner` implements RFC 6376 (`rsa-sha256`) and RFC 8463 (`ed25519-sha256`) with
+`relaxed` and `simple` header/body canonicalization. Create a reusable signer once and attach it
+to `Config.dkim` (to sign every message sent through a client or pool) or `Message.dkim`, or call
+`signer.sign` / `signer.sign_into` / `signer.signature_header` directly:
+
+```rust
+let signer = smtp.DkimSigner.from_file("example.com", "mail", "/etc/dkim/mail.key") ! panic("%{E.message}")
+let config = smtp.Config { host: "smtp.example.com", dkim: signer }
+smtp.send(config, message) ! panic("%{E.message}")
+```
 
 ## High-Performance & Streaming APIs
 
@@ -128,15 +164,16 @@ let client = smtp.connect_with(smtp.Config { host: "localhost", port: 1025, secu
 | `plain` | no TLS at all, for a relay on the same machine or a test server | 25 |
 
 A URL query can set `security`, `verify` (`true`/`false`/`1`/`0`), `auth` (`auto`, `plain`,
-`login`, `cram_md5`, `xoauth2`, `oauthbearer`), `helo_name`, `allow_insecure_auth`, `timeout_ms`,
-`server_name`, `ca_file`, and `pipelining`:
+`login`, `cram_md5`, `xoauth2`, `oauthbearer`, `external`), `helo_name`, `allow_insecure_auth`,
+`timeout_ms`, `server_name`, `ca_file`, and `pipelining`:
 `smtp://localhost:1025?security=plain&timeout_ms=10000`.
 
 With a `username`, the client logs in with `AUTH PLAIN`, `AUTH LOGIN`, or `AUTH CRAM-MD5` in
-`AuthMethod.auto` mode, or an explicit mechanism including `AuthMethod.xoauth2` and
-`AuthMethod.oauthbearer` (passing the OAuth2 bearer access token in `password`). Long credentials
-exceeding RFC 5321's 512-byte line limit automatically fall back to two-step SASL exchange. It
-only sends credentials over TLS unless `allow_insecure_auth: true` is set.
+`AuthMethod.auto` mode, or an explicit mechanism including `AuthMethod.xoauth2`,
+`AuthMethod.oauthbearer` (passing the OAuth2 bearer access token in `password`), and
+`AuthMethod.external` (mTLS client-certificate authentication, where `username` is optional). Long
+credentials exceeding RFC 5321's 512-byte line limit automatically fall back to two-step SASL
+exchange. It only sends credentials over TLS unless `allow_insecure_auth: true` is set.
 
 The client introduces itself in `EHLO` with `helo_name`, or with the address of its own end of
 the connection, as `[192.0.2.1]`, and falls back to `HELO` for a server that has no `EHLO`.
@@ -179,15 +216,21 @@ Set `message.envelope_from` (or call `client.send_with_envelope(from, recipients
 VERP or bounce routing — pass `""` or `"<>"` for an RFC 5321 null reverse-path (`MAIL FROM:<>`).
 
 When the server refuses one recipient, nothing is sent and `recipient` is thrown with the
-address in `E.address`; the connection stays usable. `client.reset()` sends an explicit `RSET`,
-and `client.ping()` sends `NOOP`. `client.send_raw`, `client.send_raw_bytes`, and
-`client.send_stream` send pre-rendered messages with a custom envelope.
+address in `E.address`; the connection stays usable. `client.send_many(messages)` sends a batch
+over one connection without letting a single refused recipient abort the remaining messages.
+Set `message.dsn` (or pass `DsnOptions`) to request RFC 3461 Delivery Status Notifications
+(`RET`, `ENVID`, `NOTIFY`, `ORCPT`) when the server advertises `DSN`. `client.reset()` sends an
+explicit `RSET`, `client.ping()` sends `NOOP`, `client.verify(addr)` sends `VRFY`, and
+`client.send_raw`, `client.send_raw_bytes`, and `client.send_stream` send pre-rendered messages
+with a custom envelope.
 
 ## Errors
 
 Everything throws `smtp.Error` (a tagged union with `to_string()` conversion to `String`).
-`E.reply_code` holds the SMTP code of the reply that caused it (0 when there was none), `E.reply`
-its text, and `E.is_temporary` (400..499) / `E.is_permanent` (>= 500) classify retryability.
+`E.reply_code` holds the SMTP code of the reply that caused it (0 when there was none),
+`E.status_code` extracts the RFC 3463 enhanced status code (such as `"5.1.1"` or `"4.2.2"`) when
+present, `E.reply` holds its text, and `E.is_temporary` (400..499) / `E.is_permanent` (>= 500)
+classify retryability.
 
 | variant | when |
 | --- | --- |
@@ -230,9 +273,9 @@ checks the sources and `make docs` regenerates the API documentation. Override t
 
 - `CHUNKING` (`BDAT`): messages are transferred via `DATA` with streaming dot-stuffing, which
   every server accepts.
-- Delivery status notifications (`DSN`) and partial delivery: a refused recipient stops the
-  whole message.
-- Cryptographic message signing (DKIM, S/MIME): DKIM typically belongs to the sending relay.
+- Partial delivery: a refused recipient stops that message without sending it to the remaining
+  recipients.
+- S/MIME encryption/signing.
 - Delivering straight to the recipient's server by its MX record: send through a relay or a
   mail provider.
 

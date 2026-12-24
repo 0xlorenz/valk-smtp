@@ -267,3 +267,39 @@ test "TLS: server_name override and min/max TLS version" {
     }
     assert(false)
 }
+
+test "TLS: AUTH EXTERNAL over mTLS with empty and explicit authzid" {
+    // 1. Empty username -> AUTH EXTERNAL =
+    let fake1 = fake_server()
+    fake1.implicit_tls = true
+    fake1.require_client_certificate = true
+    fake1.extensions = .{ "AUTH EXTERNAL" }
+    let run1 = co serve(fake1)
+    let c1 = fake_tls_config(fake1, smtp.Security.tls)
+    c1.auth = smtp.AuthMethod.external
+    c1.tls.certificate_file = test_cert()
+    c1.tls.private_key_file = test_key()
+    let cl1 = smtp.connect_with(c1) ! { println(E.message) assert(false) return }
+    assert(cl1.tls_active && cl1.authenticated)
+    cl1.close()
+    assert(await run1 == "ok")
+    assert(fake1.client_certificate == TEST_CERT_SHA256)
+    assert(fake1.transcript().contains("C: AUTH EXTERNAL =\nS: 235 "))
+
+    // 2. Non-empty username -> AUTH EXTERNAL <base64(username)>
+    let fake2 = fake_server()
+    fake2.starttls = true
+    fake2.require_client_certificate = true
+    fake2.extensions = .{ "AUTH EXTERNAL" }
+    let run2 = co serve(fake2)
+    let c2 = fake_tls_config(fake2, smtp.Security.starttls)
+    c2.auth = smtp.AuthMethod.external
+    c2.username = "relay@example.com"
+    c2.tls.certificate_file = test_cert()
+    c2.tls.private_key_file = test_key()
+    let cl2 = smtp.connect_with(c2) ! { println(E.message) assert(false) return }
+    assert(cl2.tls_active && cl2.authenticated)
+    cl2.close()
+    assert(await run2 == "ok")
+    assert(fake2.transcript().contains("C: AUTH EXTERNAL cmVsYXlAZXhhbXBsZS5jb20=\nS: 235 "))
+}

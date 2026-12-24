@@ -605,3 +605,170 @@ test "Protocol: CancelToken interrupts a slow server" {
     }
     assert(false)
 }
+
+test "Protocol: DSN (RFC 3461) non-pipelined, pipelined, xtext, and validation" {
+    // 1. Non-pipelined with RET=HDRS, ENVID with special xtext chars, NOTIFY, ORCPT
+    let fake = fake_server()
+    fake.extensions = .{ "SIZE 1000000", "DSN" }
+    let running = co serve(fake)
+    let client = smtp.connect_with(fake_config(fake)) ! { println(E.message) assert(false) return }
+    let m = simple_message()
+    m.dsn = smtp.DsnOptions {
+        ret: smtp.DsnReturn.hdrs
+        envid: "msg+1=a b"
+        notify_success: true
+        notify_failure: true
+        notify_delay: true
+        orcpt: "orig+tag@example.com"
+    }
+    client.send(m) ! { println(E.message) assert(false) return }
+
+    // 2. NOTIFY=NEVER and RET=FULL with explicit address type in ORCPT
+    let m2 = smtp.Message { from: "a@example.com", to: .{ "b@example.com" }, text: "hi" }
+    m2.dsn = smtp.DsnOptions {
+        ret: smtp.DsnReturn.full
+        notify_never: true
+        orcpt: "utf-8;bob@example.com"
+    }
+    client.send(m2) ! { println(E.message) assert(false) return }
+
+    // Invalid DSN combinations rejected before MAIL FROM
+    let bad1 = smtp.Message { from: "a@example.com", to: .{ "b@example.com" }, text: "x" }
+    bad1.dsn = smtp.DsnOptions { notify_never: true, notify_failure: true }
+    client.send(bad1) ! { assert(E is .invalid) }
+    let bad2 = smtp.Message { from: "a@example.com", to: .{ "b@example.com" }, text: "x" }
+    bad2.dsn = smtp.DsnOptions { envid: "e".pad_right(101, 'e') }
+    client.send(bad2) ! { assert(E is .invalid) }
+    let bad3 = smtp.Message { from: "a@example.com", to: .{ "b@example.com" }, text: "x" }
+    bad3.dsn = smtp.DsnOptions { envid: "a\r\nBcc: x" }
+    client.send(bad3) ! { assert(E is .invalid) }
+
+    client.close()
+    assert(await running == "ok")
+    let tr = fake.transcript()
+    assert(tr.contains(" RET=HDRS ENVID=msg+2B1+3Da+20b\n"))
+    assert(tr.contains("C: RCPT TO:<bob@example.com> NOTIFY=SUCCESS,FAILURE,DELAY ORCPT=rfc822;orig+2Btag@example.com\n"))
+    assert(tr.contains(" RET=FULL\n"))
+    assert(tr.contains("C: RCPT TO:<b@example.com> NOTIFY=NEVER ORCPT=utf-8;bob@example.com\n"))
+
+    // 3. Pipelined DSN
+    let fake_p = fake_server()
+    fake_p.extensions = .{ "PIPELINING", "DSN" }
+    let run_p = co serve(fake_p)
+    let cl_p = smtp.connect_with(fake_config(fake_p)) ! { assert(false) return }
+    cl_p.send_raw("a@example.com", .{ "b@example.com" }, "Subject: dsn\r\n\r\nhi", smtp.DsnOptions { ret: smtp.DsnReturn.full, notify_failure: true }) ! { println(E.message) assert(false) return }
+    cl_p.close()
+    assert(await run_p == "ok")
+    assert(fake_p.transcript().contains("C: MAIL FROM:<a@example.com> RET=FULL\n"))
+    assert(fake_p.transcript().contains("C: RCPT TO:<b@example.com> NOTIFY=FAILURE\n"))
+
+    // 4. Server without DSN extension rejects cleanly before MAIL FROM
+    let fake_no = fake_server()
+    fake_no.extensions = .{ "SIZE 1000000" }
+    let run_no = co serve(fake_no)
+    let cl_no = smtp.connect_with(fake_config(fake_no)) ! { assert(false) return }
+    cl_no.send(m) ! { assert(E is .invalid && E.message.contains("DSN")) }
+    cl_no.close()
+    assert(await run_no == "ok")
+    assert(!fake_no.transcript().contains("MAIL FROM"))
+}
+
+test "Protocol: VRFY command" {
+    let fake = fake_server()
+    fake.vrfy_reply = "250 2.1.5 Ada Lovelace <ada@example.com>"
+    let running = co serve(fake)
+    let client = smtp.connect_with(fake_config(fake)) ! { assert(false) return }
+    let res = client.verify("ada@example.com") ! { println(E.message) assert(false) return }
+    assert(res == "2.1.5 Ada Lovelace <ada@example.com>")
+
+    // 252 (cannot verify, will attempt delivery) is also accepted per RFC 5321
+    fake.vrfy_reply = "252 2.5.2 Cannot VRFY user, but will accept message"
+    let res2 = client.verify("bob@example.com") ! { assert(false) return }
+    assert(res2.starts_with("2.5.2"))
+
+    // 550 throws .recipient with status_code
+    fake.vrfy_reply = "550 5.1.1 User unknown"
+    client.verify("nobody@example.com") ! {
+        assert(E is .recipient)
+        assert(E.reply_code == 550)
+        assert(E.status_code == "5.1.1")
+        assert(E.address == "nobody@example.com")
+    }
+
+    // Invalid inputs refused before sending
+    client.verify("") ! { assert(E is .invalid) }
+    client.verify("ada\r\nQUIT") ! { assert(E is .invalid) }
+
+    client.close()
+    assert(await running == "ok")
+    assert(fake.transcript().contains("C: VRFY ada@example.com\n"))
+}
+
+test "Protocol: Client.send_many continues across per-message errors" {
+    let fake = fake_server()
+    fake.reject = .{ "bad@example.com" }
+    let running = co serve(fake)
+    let client = smtp.connect_with(fake_config(fake)) ! { assert(false) return }
+
+    let m0 = smtp.Message { from: "a@example.com", to: .{ "ok1@example.com" }, subject: "M0", text: "0" }
+    let m1 = smtp.Message { from: "a@example.com", to: .{ "bad@example.com" }, subject: "M1", text: "1" }
+    let m2 = smtp.Message { from: "", to: .{ "ok2@example.com" }, text: "invalid" }
+    let m3 = smtp.Message { from: "a@example.com", to: .{ "ok3@example.com" }, subject: "M3", text: "3" }
+
+    let results = client.send_many(.{ m0, m1, m2, m3 })
+    client.close()
+    assert(await running == "ok")
+
+    assert(results.length == 4)
+    let r0 = results.get(0) ! { assert(false) return }
+    let r1 = results.get(1) ! { assert(false) return }
+    let r2 = results.get(2) ! { assert(false) return }
+    let r3 = results.get(3) ! { assert(false) return }
+    assert(r0.ok && r0.index == 0 && r0.reply.contains("FAKE1"))
+    assert(!r1.ok && r1.index == 1)
+    let e1 = r1.error
+    assert(isset(e1) && e1 is .recipient && e1.address == "bad@example.com")
+    assert(!r2.ok && r2.index == 2)
+    let e2 = r2.error
+    assert(isset(e2) && e2 is .invalid)
+    assert(r3.ok && r3.index == 3 && r3.reply.contains("FAKE1"))
+    assert(fake.messages.length == 2)
+}
+
+test "Protocol: allow_8bit falls back to quoted-printable when server lacks 8BITMIME" {
+    let fake = fake_server()
+    fake.extensions = .{ "SIZE 1000000" } // no 8BITMIME
+    let running = co serve(fake)
+    let client = smtp.connect_with(fake_config(fake)) ! { assert(false) return }
+    let m = smtp.Message {
+        from: "ada@example.com"
+        to: .{ "bob@example.com" }
+        subject: "8bit fallback"
+        text: "Hello from Köln today"
+        allow_8bit: true
+    }
+    client.send(m) ! { println(E.message) assert(false) return }
+    client.close()
+    assert(await running == "ok")
+    assert(!fake.transcript().contains("BODY=8BITMIME"))
+    let received = fake.messages.get(0) ! ""
+    assert(received.contains("Content-Transfer-Encoding: quoted-printable\r\n"))
+    assert(wire_safe(received))
+    // Original message property was not mutated
+    assert(m.allow_8bit)
+}
+
+test "Protocol: AUTH EXTERNAL two-step fallback and validation" {
+    let fake = fake_server()
+    fake.extensions = .{ "AUTH EXTERNAL" }
+    let running = co serve(fake)
+    let config = fake_config(fake)
+    config.auth = smtp.AuthMethod.external
+    config.username = "u".pad_right(450, 'u')
+    config.allow_insecure_auth = true
+    let client = smtp.connect_with(config) ! { println(E.message) assert(false) return }
+    assert(client.authenticated)
+    client.close()
+    assert(await running == "ok")
+    assert(fake.transcript().contains("C: AUTH EXTERNAL\nS: 334 \nC: "))
+}

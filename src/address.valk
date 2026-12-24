@@ -152,13 +152,13 @@ fn unquote(text: String) String {
 
 // The tokens of one address in a header: the name as words, a quoted-string or encoded-words,
 // then `<email>`
-fn address_tokens(address: Address) Array[String] {
+fn address_tokens(address: Address, encoding: HeaderEncoding (HeaderEncoding.base64)) Array[String] {
     let email = "<" + address.email + ">"
     if address.name.length == 0 : return .{ address.email }
     let name = address.name
     let tokens = Array[String]{}
     if needs_encoding(name) || name.length > 200 {
-        tokens = encoded_words(name)
+        tokens = encoded_words_with(name, encoding)
     } else if is_phrase(name) {
         tokens = name.split(" ")
     } else {
@@ -179,10 +179,10 @@ fn is_phrase(name: String) bool {
 }
 
 // A list of addresses as header tokens, with a comma after every address but the last
-fn address_list_tokens(addresses: Array[Address]) Array[String] {
+fn address_list_tokens(addresses: Array[Address], encoding: HeaderEncoding (HeaderEncoding.base64)) Array[String] {
     let tokens = Array[String]{}
     each addresses as address, index {
-        let parts = address_tokens(address)
+        let parts = address_tokens(address, encoding)
         if index + 1 < addresses.length {
             let last = parts.length - 1
             parts.set(last, (parts.get(last) ! "") + ",") _

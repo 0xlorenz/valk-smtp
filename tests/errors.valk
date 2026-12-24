@@ -245,6 +245,29 @@ test "Errors: is_temporary and is_permanent helpers" {
     assert(!perm.is_temporary && perm.is_permanent)
     let none: smtp.Error = .invalid("bad")
     assert(!none.is_temporary && !none.is_permanent)
+    assert(none.status_code == "")
+}
+
+test "Errors: RFC 3463 enhanced status_code parsing" {
+    let e1: smtp.Error = .recipient("no user", 550, "5.1.1 <x@example.com>: User unknown", "x@example.com")
+    assert(e1.status_code == "5.1.1")
+    let e2: smtp.Error = .rejected("try later", 452, "4.2.2 Mailbox full\nPlease try again")
+    assert(e2.status_code == "4.2.2")
+    let e3: smtp.Error = .closed("closing", 421, "4.7.0 Too many connections")
+    assert(e3.status_code == "4.7.0")
+    let e4: smtp.Error = .rejected("multi digit", 554, "5.100.200 Custom detail")
+    assert(e4.status_code == "5.100.200")
+    let e5: smtp.Error = .rejected("only code", 554, "5.7.1")
+    assert(e5.status_code == "5.7.1")
+    // Absent or malformed enhanced status codes return ""
+    let plain: smtp.Error = .rejected("plain", 550, "User unknown")
+    assert(plain.status_code == "")
+    let bad_class: smtp.Error = .rejected("bad", 550, "3.1.1 Weird")
+    assert(bad_class.status_code == "")
+    let glued: smtp.Error = .rejected("glued", 550, "5.1.1abc User")
+    assert(glued.status_code == "")
+    let to: smtp.Error = .timeout("timed out")
+    assert(to.status_code == "")
 }
 
 test "Errors: 421 after DATA throws closed and drops client" {

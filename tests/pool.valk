@@ -1,0 +1,207 @@
+use smtp
+use valk.sync
+use valk.time
+
+test "Pool: reuses one connection across multiple sends" {
+    let fake = fake_server()
+    let running = co serve_many(fake, 1)
+    let p = smtp.pool(fake_config(fake), smtp.PoolConfig { max_connections: 4, max_idle: 2 })
+    let i: uint = 0
+    while i < 5 {
+        let m = smtp.Message { from: "a@example.com", to: .{ "b@example.com" }, subject: "Msg %{i}", text: "Body %{i}" }
+        let reply = p.send(m) ! { println(E.message) assert(false) return }
+        assert(reply.contains("FAKE1"))
+        i++
+    }
+    let st = p.stats()
+    assert(st.idle == 1 && st.active == 0 && !st.closed)
+    p.close()
+    assert(p.stats().idle == 0 && p.stats().closed)
+    assert(await running == 1)
+    assert(fake.connections_accepted == 1)
+    assert(fake.messages.length == 5)
+}
+
+test "Pool: retries transient 4xx errors and keeps Message-ID, does not retry 5xx" {
+    // 1. Transient 451 fails twice, succeeds on 3rd attempt (max_retries: 2)
+    let fake = fake_server()
+    fake.fail_data_count = 2
+    fake.fail_data_reply = "451 4.3.0 Try again later"
+    let running = co serve_many(fake, 1)
+    let p = smtp.pool(fake_config(fake), smtp.PoolConfig {
+        max_connections: 2
+        max_retries: 2
+        retry_delay_ms: 10
+    })
+    let msg = smtp.Message { from: "a@example.com", to: .{ "b@example.com" }, subject: "Retry", text: "hi" }
+    let reply = p.send(msg) ! { println(E.message) assert(false) return }
+    assert(reply.contains("FAKE1"))
+    p.close()
+    assert(await running == 1)
+    // All 3 attempts ran on the same pooled connection with the same Message-ID
+    assert(fake.messages.length == 3)
+    assert((fake.messages.get(0) ! "").contains("Message-ID: " + msg.message_id))
+    assert((fake.messages.get(2) ! "").contains("Message-ID: " + msg.message_id))
+
+    // 2. Permanent 550 is NOT retried
+    let fake2 = fake_server()
+    fake2.reject = .{ "bad@example.com" }
+    let run2 = co serve_many(fake2, 1)
+    let p2 = smtp.pool(fake_config(fake2), smtp.PoolConfig { max_retries: 3, retry_delay_ms: 10 })
+    let bad = smtp.Message { from: "a@example.com", to: .{ "bad@example.com" }, text: "nope" }
+    p2.send(bad) ! {
+        assert(E is .recipient)
+        assert(E.reply_code == 550)
+        assert(E.status_code == "5.1.1")
+    }
+    p2.close()
+    assert(await run2 == 1)
+    // Verify only 1 RCPT TO was attempted (no retries on 5xx)
+    let rcpt_count: uint = 0
+    each fake2.lines as line {
+        if line.starts_with("C: RCPT TO:") : rcpt_count++
+    }
+    assert(rcpt_count == 1)
+}
+
+test "Pool: transparently reconnects on stale dropped idle connection" {
+    let fake = fake_server()
+    fake.drop_after_messages = 1 // server closes socket right after message 1
+    let running = co serve_many(fake, 2)
+    let p = smtp.pool(fake_config(fake), smtp.PoolConfig {
+        max_connections: 2
+        max_idle: 2
+        max_retries: 0 // even with max_retries=0, stale idle conn reconnects once
+    })
+    let m1 = smtp.Message { from: "a@example.com", to: .{ "b@example.com" }, subject: "One", text: "1" }
+    let m2 = smtp.Message { from: "a@example.com", to: .{ "b@example.com" }, subject: "Two", text: "2" }
+    p.send(m1) ! { println(E.message) assert(false) return }
+    // Give server coroutine a brief tick to close the first socket
+    time.sleep_ms(20)
+    p.send(m2) ! { println(E.message) assert(false) return }
+    p.close()
+    assert(await running == 2)
+    assert(fake.connections_accepted == 2)
+    assert(fake.messages.length == 2)
+}
+
+test "Pool: max_messages_per_conn, idle eviction, and health_check NOOP" {
+    // 1. max_messages_per_conn: 2 opens 2 connections for 4 sends
+    let fake = fake_server()
+    let running = co serve_many(fake, 2)
+    let p = smtp.pool(fake_config(fake), smtp.PoolConfig {
+        max_connections: 2
+        max_idle: 2
+        max_messages_per_conn: 2
+    })
+    let i: uint = 0
+    while i < 4 {
+        p.send_raw("a@example.com", .{ "b@example.com" }, "Subject: x\r\n\r\nhi") ! { println(E.message) assert(false) return }
+        i++
+    }
+    p.close()
+    assert(await running == 2)
+    assert(fake.connections_accepted == 2)
+
+    // 2. health_check_ms sends NOOP before reuse, and idle_timeout_ms + evict_idle evicts old idle conns
+    let fake2 = fake_server()
+    let run2 = co serve_many(fake2, 1)
+    let p2 = smtp.pool(fake_config(fake2), smtp.PoolConfig {
+        max_connections: 2
+        max_idle: 2
+        health_check_ms: 20
+        idle_timeout_ms: 80
+    })
+    p2.send_raw("a@example.com", .{ "b@example.com" }, "Subject: h1\r\n\r\n1") ! { assert(false) return }
+    time.sleep_ms(30)
+    p2.send_raw("a@example.com", .{ "b@example.com" }, "Subject: h2\r\n\r\n2") ! { assert(false) return }
+    assert(fake2.transcript().contains("C: NOOP\nS: 250 "))
+    time.sleep_ms(100)
+    let evicted = p2.evict_idle()
+    assert(evicted == 1)
+    assert(p2.stats().idle == 0)
+    p2.close()
+    assert(await run2 == 1)
+}
+
+test "Pool: concurrency cap, acquire/release/discard, send_many, and close" {
+    let fake = fake_server()
+    fake.reject = .{ "bad@example.com" }
+    let running = co serve_many(fake, 2)
+    let p = smtp.pool(fake_config(fake), smtp.PoolConfig { max_connections: 2, max_idle: 2, max_retries: 0 })
+
+    // Manual acquire + release + discard
+    let c1 = p.acquire() ! { assert(false) return }
+    let c2 = p.acquire() ! { assert(false) return }
+    assert(p.stats().active == 2)
+    p.release(c1)
+    p.discard(c2)
+    assert(p.stats().active == 0 && p.stats().idle == 1)
+
+    // send_many over pooled connection
+    let batch = Array[smtp.Message]{
+        smtp.Message { from: "a@example.com", to: .{ "ok1@example.com" }, text: "1" },
+        smtp.Message { from: "a@example.com", to: .{ "bad@example.com" }, text: "2" },
+        smtp.Message { from: "a@example.com", to: .{ "ok2@example.com" }, text: "3" },
+    }
+    let res = p.send_many(batch)
+    assert(res.length == 3)
+    assert((res.get(0) ! smtp.SendResult { index: 0, ok: false }).ok)
+    assert(!(res.get(1) ! smtp.SendResult { index: 1, ok: true }).ok)
+    assert((res.get(2) ! smtp.SendResult { index: 2, ok: false }).ok)
+
+    // Close pool rejects new sends and acquires
+    p.close()
+    assert(await running == 2)
+    p.acquire() ! { assert(E is .closed) }
+    p.send_raw_bytes("a@example.com", .{ "b@example.com" }, "x") ! { assert(E is .closed) }
+}
+
+test "Pool: CancelToken interrupts retry backoff" {
+    let fake = fake_server()
+    fake.fail_data_count = 5
+    fake.fail_data_reply = "451 4.3.0 Slow retry"
+    let running = co serve_many(fake, 1)
+    let token = sync.CancelToken.new() ! { assert(false) return }
+    let cfg = fake_config(fake)
+    cfg.cancel = token
+    let p = smtp.pool(cfg, smtp.PoolConfig { max_retries: 3, retry_delay_ms: 2000 })
+    co cancel_after(token, 60)
+    p.send_raw("a@example.com", .{ "b@example.com" }, "Subject: cancel\r\n\r\nhi") ! {
+        assert(E is .closed)
+        assert(E.message.contains("cancelled"))
+        p.close()
+        await running
+        return
+    }
+    assert(false)
+}
+
+test "Pool: concurrent coroutine sends share capped pool slots" {
+    let fake = fake_server()
+    let running = co serve_many(fake, 2)
+    let p = smtp.pool(fake_config(fake), smtp.PoolConfig { max_connections: 2, max_idle: 2 })
+    let wg = sync.WaitGroup.new() ! { assert(false) return }
+    let sent = Array[uint]{ 0 }
+    let i: uint = 0
+    while i < 6 {
+        wg.add(1)
+        co fn(pool: smtp.Pool, idx: uint, w: sync.WaitGroup, ok: Array[uint]) {
+            let m = smtp.Message { from: "a@example.com", to: .{ "b@example.com" }, subject: "C%{idx}", text: "body %{idx}" }
+            pool.send(m) ! {
+                println(E.message)
+                w.done()
+                return
+            }
+            ok.set(0, (ok.get(0) ! 0) + 1) _
+            w.done()
+        }(p, i, wg, sent)
+        i++
+    }
+    wg.wait() _
+    p.close()
+    await running
+    assert((sent.get(0) ! 0) == 6)
+    assert(fake.messages.length == 6)
+    assert(fake.connections_accepted <= 2)
+}

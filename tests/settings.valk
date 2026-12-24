@@ -54,6 +54,8 @@ test "Settings: from a URL" {
     assert(xo.auth == smtp.AuthMethod.xoauth2)
     let ob = smtp.config_from_url("smtp://example.com?auth=oauthbearer") ! { assert(false) return }
     assert(ob.auth == smtp.AuthMethod.oauthbearer)
+    let ext = smtp.config_from_url("smtps://example.com?auth=external") ! { assert(false) return }
+    assert(ext.auth == smtp.AuthMethod.external)
 
     let bad = Array[String]{
         "http://example.com",

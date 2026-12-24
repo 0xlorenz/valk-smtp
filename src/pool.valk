@@ -1,0 +1,418 @@
+use valk.core
+use valk.sync
+use valk.time
+
+/// Configuration for an SMTP connection `Pool`.
++ class PoolConfig {
+    /// Maximum number of concurrent open connections (0 uses default 8).
+    + max_connections: uint (8)
+    /// Maximum number of idle connections retained in the pool.
+    + max_idle: uint (4)
+    /// Close idle connections unused longer than this many milliseconds (0 disables idle eviction).
+    + idle_timeout_ms: uint (60000)
+    /// Close connections older than this many milliseconds (0 disables lifetime limit).
+    + max_lifetime_ms: uint (600000)
+    /// Recycle a connection after sending this many messages (0 = unlimited).
+    + max_messages_per_conn: uint (0)
+    /// Send `NOOP` before reusing a connection idle for at least this many milliseconds (0 disables).
+    + health_check_ms: uint (15000)
+    /// Maximum milliseconds to wait for a pool slot (0 falls back to `Config.timeout_ms`).
+    + acquire_timeout_ms: uint (30000)
+    /// Retry attempts after transient failures (4xx SMTP errors, timeouts, connection drops). 0 disables retries.
+    + max_retries: uint (2)
+    /// Initial backoff delay between retries in milliseconds (doubles per attempt, capped at 5000ms).
+    + retry_delay_ms: uint (250)
+}
+
+/// Snapshot of a `Pool`'s current utilization.
++ class PoolStats {
+    /// Connections currently idle and ready for reuse.
+    + idle: uint
+    /// Connections currently checked out.
+    + active: uint
+    /// Configured maximum concurrent connections.
+    + max_connections: uint
+    /// Whether `Pool.close()` has been called.
+    + closed: bool
+}
+
+class PoolEntry {
+    client: Client
+    created_ms: uint
+    last_used_ms: uint
+    messages_sent: uint (0)
+}
+
+/// Opens a reusable SMTP connection pool with idle eviction, health checks, and transient-error retries.
++ fn pool(config: Config, options: PoolConfig (PoolConfig {})) Pool {
+    return Pool.new(config, options)
+}
+
+/// A coroutine-safe SMTP connection pool that reuses live connections across sends, evicts
+/// stale or expired idle connections, and automatically reconnects and retries transient 4xx
+/// or network errors.
++ class Pool {
+    /// The SMTP connection configuration used to open new connections.
+    ~ config: Config
+    /// The pool sizing, eviction, and retry settings.
+    ~ options: PoolConfig
+    - mu: core.Mutex
+    - slots: sync.Semaphore
+    - idle: Deque[PoolEntry] (.{})
+    - active: uint (0)
+    - closed: bool (false)
+    - max_conns: uint
+
+    /// Creates a new connection pool using `config` and `options`.
+    + static fn new(config: Config, options: PoolConfig (PoolConfig {})) Pool {
+        let max_c = options.max_connections > 0 ? options.max_connections : 8
+        let mu = core.Mutex.new() ! panic("Failed to create pool mutex")
+        let slots = sync.Semaphore.new(max_c) ! panic("Failed to create pool semaphore")
+        return Pool {
+            config: config
+            options: options
+            mu: mu
+            slots: slots
+            max_conns: max_c
+        }
+    }
+
+    /// Acquires a ready `Client` from the pool, reusing a healthy idle connection or opening a
+    /// new one. Always return it with `release(client)` or `discard(client)`.
+    + fn acquire() Client !Error {
+        let entry, _ = this.acquire_entry() !>
+        return entry.client
+    }
+
+    /// Returns a `Client` acquired from `acquire()` back to the pool (or closes it if the pool
+    /// is closed, full, or the connection is closed).
+    + fn release(client: Client) {
+        let now = time.mono_ms()
+        this.release_entry(PoolEntry {
+            client: client
+            created_ms: now
+            last_used_ms: now
+            messages_sent: 0
+        })
+    }
+
+    /// Closes a `Client` acquired from `acquire()` and releases its pool slot without reusing it.
+    + fn discard(client: Client) {
+        this.mu.lock()
+        if this.active > 0 : this.active--
+        this.mu.unlock()
+        this.slots.release()
+        client.drop()
+    }
+
+    /// Evicts expired or closed idle connections and returns how many were closed.
+    + fn evict_idle() uint {
+        let now = time.mono_ms()
+        let to_close = Array[Client]{}
+        this.mu.lock()
+        let keep = Deque[PoolEntry]{}
+        while !this.idle.is_empty() {
+            let entry = this.idle.pop_front() ! break
+            if this.is_expired(entry, now) {
+                to_close.append(entry.client)
+            } else {
+                keep.push_back(entry)
+            }
+        }
+        this.idle = keep
+        this.mu.unlock()
+        each to_close as c : c.close()
+        return to_close.length
+    }
+
+    /// Returns a snapshot of the pool's current idle/active counts.
+    + fn stats() PoolStats {
+        this.mu.lock()
+        let s = PoolStats {
+            idle: this.idle.length
+            active: this.active
+            max_connections: this.max_conns
+            closed: this.closed
+        }
+        this.mu.unlock()
+        return s
+    }
+
+    /// Marks the pool closed and closes every idle connection.
+    + fn close() {
+        let to_close = Array[Client]{}
+        this.mu.lock()
+        this.closed = true
+        while !this.idle.is_empty() {
+            let entry = this.idle.pop_front() ! break
+            to_close.append(entry.client)
+        }
+        this.mu.unlock()
+        each to_close as c : c.close()
+    }
+
+    /// Sends a message using a pooled connection, automatically reconnecting stale connections
+    /// and retrying transient 4xx or network errors according to `PoolConfig`.
+    + fn send(message: Message) String !Error {
+        let envelope_from = message.envelope_from.length > 0 ? message.envelope_from : message.from
+        let recipients = message.recipients() !>
+        return this.send_with_envelope(envelope_from, recipients, message, null) !>
+    }
+
+    /// Sends `message` with an explicit envelope using a pooled connection and retry policy.
+    + fn send_with_envelope(envelope_from: String, recipients: Array[String], message: Message, dsn: ?DsnOptions (null)) String !Error {
+        return this.execute_with_retry(fn(client: Client) String !Error {
+            return client.send_with_envelope(envelope_from, recipients, message, dsn) !>
+        }) !>
+    }
+
+    /// Sends a pre-rendered RFC 5322 message string using a pooled connection and retry policy.
+    + fn send_raw(from: String, recipients: Array[String], data: String, dsn: ?DsnOptions (null)) String !Error {
+        return this.send_raw_bytes(from, recipients, data, dsn) !>
+    }
+
+    /// Zero-copy counterpart of `send_raw` using a pooled connection and retry policy.
+    + fn send_raw_bytes(from: String, recipients: Array[String], data: local &[u8], dsn: ?DsnOptions (null)) String !Error {
+        return this.execute_with_retry(fn(client: Client) String !Error {
+            return client.send_raw_bytes(from, recipients, data, dsn) !>
+        }) !>
+    }
+
+    /// Sends a batch of messages reusing a pooled connection (reconnecting cleanly if the
+    /// connection drops mid-batch or hits `max_messages_per_conn`), returning one `SendResult`
+    /// per message.
+    + fn send_many(messages: Array[Message]) Array[SendResult] {
+        let results = Array[SendResult].new(messages.length)
+        if messages.length == 0 : return results
+
+        let current: ?PoolEntry = null
+        let reused = false
+        each messages as message, index {
+            if !isset(current) {
+                let entry, was_reused = this.acquire_entry() ! {
+                    results.append(SendResult { index: index, ok: false, error: E })
+                    continue
+                }
+                current = entry
+                reused = was_reused
+            }
+            let entry = current ?? continue
+            let reply = entry.client.send(message) ! {
+                let err = E
+                if entry.client.closed || err is .closed || err is .connect || err is .timeout {
+                    this.discard_entry(entry)
+                    current = null
+                    // Retry once on a fresh connection when a reused or dropped connection failed
+                    if reused || this.options.max_retries > 0 {
+                        let retry_reply = this.send(message) ! {
+                            results.append(SendResult { index: index, ok: false, error: E })
+                            continue
+                        }
+                        results.append(SendResult { index: index, ok: true, reply: retry_reply })
+                        continue
+                    }
+                } else if err.is_temporary && this.options.max_retries > 0 {
+                    this.release_entry(entry)
+                    current = null
+                    let retry_reply = this.send(message) ! {
+                        results.append(SendResult { index: index, ok: false, error: E })
+                        continue
+                    }
+                    results.append(SendResult { index: index, ok: true, reply: retry_reply })
+                    continue
+                }
+                results.append(SendResult { index: index, ok: false, error: err })
+                reused = false
+                continue
+            }
+            entry.messages_sent++
+            reused = false
+            results.append(SendResult { index: index, ok: true, reply: reply })
+            let max_msgs = this.options.max_messages_per_conn
+            if max_msgs > 0 && entry.messages_sent >= max_msgs {
+                this.discard_entry(entry)
+                current = null
+            }
+        }
+        if isset(current) : this.release_entry(current)
+        return results
+    }
+
+    // Core retry loop shared by send, send_with_envelope, send_raw, send_raw_bytes
+    fn execute_with_retry(op: local fn(Client)(String !Error)) String !Error {
+        let max_retries = this.options.max_retries
+        let attempt: uint = 0
+        let stale_retried = false
+        while true {
+            let entry, reused = this.acquire_entry() ! {
+                if is_retryable_error(E) && attempt < max_retries {
+                    this.backoff_sleep(attempt) !>
+                    attempt++
+                    continue
+                }
+                throw E
+            }
+            let reply = op(entry.client) ! {
+                let err = E
+                let conn_broken = entry.client.closed || err is .closed || err is .connect || err is .timeout
+                if conn_broken {
+                    this.discard_entry(entry)
+                } else {
+                    this.release_entry(entry)
+                }
+                // Stale pooled connection: transparently reconnect once immediately
+                if reused && conn_broken && !stale_retried {
+                    stale_retried = true
+                    continue
+                }
+                if is_retryable_error(err) && attempt < max_retries {
+                    this.backoff_sleep(attempt) !>
+                    attempt++
+                    continue
+                }
+                throw err
+            }
+            entry.messages_sent++
+            this.release_entry(entry)
+            return reply
+        }
+    }
+
+    fn acquire_entry() (PoolEntry, bool) !Error {
+        let cancel = this.config.cancel
+        if isset(cancel) && cancel.is_cancelled() {
+            throw .closed("The operation was cancelled", 0, "")
+        }
+        this.mu.lock()
+        let is_closed = this.closed
+        this.mu.unlock()
+        if is_closed : throw .closed("The SMTP pool is closed", 0, "")
+
+        let wait_ms = this.options.acquire_timeout_ms > 0 ? this.options.acquire_timeout_ms : this.config.timeout_ms
+        this.slots.acquire(wait_ms, cancel) ! {
+            if E is .cancelled : throw .closed("The operation was cancelled", 0, "")
+            throw .timeout("Waiting for an SMTP pool connection took too long")
+        }
+
+        // Re-check closed after acquiring slot
+        this.mu.lock()
+        if this.closed {
+            this.mu.unlock()
+            this.slots.release()
+            throw .closed("The SMTP pool is closed", 0, "")
+        }
+        this.active++
+        this.mu.unlock()
+
+        // Try reusing the freshest idle connection (LIFO)
+        while true {
+            let now = time.mono_ms()
+            let candidate: ?PoolEntry = null
+            let stale = Array[Client]{}
+            this.mu.lock()
+            while !this.idle.is_empty() {
+                let entry = this.idle.pop_back() ! break
+                if this.is_expired(entry, now) {
+                    stale.append(entry.client)
+                } else {
+                    candidate = entry
+                    break
+                }
+            }
+            this.mu.unlock()
+            each stale as c : c.close()
+
+            if !isset(candidate) : break
+            let hc = this.options.health_check_ms
+            if hc > 0 && now >= candidate.last_used_ms && (now - candidate.last_used_ms) >= hc {
+                if !candidate.client.ping() {
+                    candidate.client.drop()
+                    continue
+                }
+            }
+            return (candidate, true)
+        }
+
+        // Open a fresh connection outside the mutex
+        let client = connect_with(this.config) ! {
+            this.mu.lock()
+            if this.active > 0 : this.active--
+            this.mu.unlock()
+            this.slots.release()
+            throw E
+        }
+        let now = time.mono_ms()
+        return (PoolEntry {
+            client: client
+            created_ms: now
+            last_used_ms: now
+            messages_sent: 0
+        }, false)
+    }
+
+    fn release_entry(entry: PoolEntry) {
+        let now = time.mono_ms()
+        entry.last_used_ms = now
+        let keep = !entry.client.closed
+        let max_life = this.options.max_lifetime_ms
+        if keep && max_life > 0 && now >= entry.created_ms && (now - entry.created_ms) >= max_life : keep = false
+        let max_msgs = this.options.max_messages_per_conn
+        if keep && max_msgs > 0 && entry.messages_sent >= max_msgs : keep = false
+
+        let evict_oldest: ?Client = null
+        this.mu.lock()
+        if this.active > 0 : this.active--
+        if this.closed || !keep || this.options.max_idle == 0 {
+            keep = false
+        } else {
+            if this.idle.length >= this.options.max_idle {
+                let oldest = this.idle.pop_front() ! null
+                if isset(oldest) : evict_oldest = oldest.client
+            }
+            this.idle.push_back(entry)
+        }
+        this.mu.unlock()
+        this.slots.release()
+
+        if !keep : entry.client.close()
+        if isset(evict_oldest) : evict_oldest.close()
+    }
+
+    fn discard_entry(entry: PoolEntry) {
+        this.mu.lock()
+        if this.active > 0 : this.active--
+        this.mu.unlock()
+        this.slots.release()
+        entry.client.drop()
+    }
+
+    fn is_expired(entry: PoolEntry, now: uint) bool {
+        if entry.client.closed : return true
+        let idle_t = this.options.idle_timeout_ms
+        if idle_t > 0 && now >= entry.last_used_ms && (now - entry.last_used_ms) >= idle_t : return true
+        let max_life = this.options.max_lifetime_ms
+        if max_life > 0 && now >= entry.created_ms && (now - entry.created_ms) >= max_life : return true
+        let max_msgs = this.options.max_messages_per_conn
+        if max_msgs > 0 && entry.messages_sent >= max_msgs : return true
+        return false
+    }
+
+    fn backoff_sleep(attempt: uint) !Error {
+        let base = this.options.retry_delay_ms
+        if base == 0 : return
+        let shift: uint = attempt < 6 ? attempt : 6
+        let delay = base << shift
+        if delay > 5000 : delay = 5000
+        let cancel = this.config.cancel
+        if isset(cancel) {
+            if cancel.wait(delay) : throw .closed("The operation was cancelled", 0, "")
+            return
+        }
+        time.sleep_ms(delay)
+    }
+}
+
+fn is_retryable_error(err: Error) bool {
+    if err.is_temporary : return true
+    return err is .connect || err is .timeout || err is .closed
+}

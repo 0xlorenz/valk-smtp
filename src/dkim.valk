@@ -1,0 +1,568 @@
+use valk.crypto
+use valk.fs
+use valk.io
+use valk.time
+
+/// DKIM canonicalization algorithm for headers or body (RFC 6376 Section 3.4).
++ enum DkimCanonicalization {
+    /// Whitespace-tolerant canonicalization (`relaxed`). Recommended and default.
+    relaxed
+    /// Byte-for-byte canonicalization (`simple`).
+    simple
+}
+
+/// DKIM signature algorithm (RFC 6376 / RFC 8463).
++ enum DkimAlgorithm {
+    /// Automatically matches the private key type (`rsa-sha256` for RSA, `ed25519-sha256` for Ed25519).
+    auto
+    /// RSA PKCS#1 v1.5 with SHA-256 (`rsa-sha256`).
+    rsa_sha256
+    /// Ed25519 over SHA-256 header hash (`ed25519-sha256`, RFC 8463).
+    ed25519_sha256
+}
+
+// Default headers signed by DKIM when no custom list is supplied (only present headers are signed).
+fn default_dkim_headers() Array[String] {
+    return .{
+        "from", "to", "cc", "reply-to", "subject", "date",
+        "message-id", "in-reply-to", "references",
+        "mime-version", "content-type", "content-transfer-encoding"
+    }
+}
+
+/// Reusable RFC 6376 / RFC 8463 DKIM signer caching a parsed RSA or Ed25519 private key.
+///
+/// Attach to `Message.dkim` or `Config.dkim`, or call `sign`, `sign_into`, or `signature_header`
+/// directly on a rendered RFC 5322 message.
++ class DkimSigner {
+    /// Signing domain (`d=`), such as `example.com`.
+    ~ domain: String
+    /// DNS selector (`s=`), such as `mail` (publishes at `mail._domainkey.example.com`).
+    ~ selector: String
+    /// Effective signature algorithm (`rsa_sha256` or `ed25519_sha256`).
+    ~ algorithm: DkimAlgorithm
+    /// Header canonicalization mode.
+    ~ header_canon: DkimCanonicalization
+    /// Body canonicalization mode.
+    ~ body_canon: DkimCanonicalization
+    /// Lowercase header names to sign (present headers are signed in order).
+    ~ headers: Array[String]
+    /// Optional signature lifetime in seconds (`x=t+expire_after_seconds`); 0 omits `x=`.
+    ~ expire_after_seconds: uint (0)
+    /// Optional Agent or User Identifier (`i=`), e.g. `@example.com` or `ada@example.com`.
+    ~ identity: String ("")
+    - key: crypto.PrivateKey
+
+    /// Creates a DKIM signer from a PEM-encoded RSA or Ed25519 private key.
+    + static fn from_pem(
+        domain: String,
+        selector: String,
+        private_key_pem: local &[u8],
+        password: ?String (null),
+        header_canon: DkimCanonicalization (DkimCanonicalization.relaxed),
+        body_canon: DkimCanonicalization (DkimCanonicalization.relaxed),
+        headers: ?Array[String] (null),
+        expire_after_seconds: uint (0),
+        identity: String ("")
+    ) DkimSigner !Error {
+        let key = crypto.PrivateKey.from_pem(private_key_pem, password) ! {
+            throw .invalid("Cannot read DKIM private key from PEM")
+        }
+        return DkimSigner.from_key(domain, selector, key, header_canon, body_canon, headers, expire_after_seconds, identity) !>
+    }
+
+    /// Creates a DKIM signer by reading a PEM private key from `key_path`.
+    + static fn from_file(
+        domain: String,
+        selector: String,
+        key_path: String,
+        password: ?String (null),
+        header_canon: DkimCanonicalization (DkimCanonicalization.relaxed),
+        body_canon: DkimCanonicalization (DkimCanonicalization.relaxed),
+        headers: ?Array[String] (null),
+        expire_after_seconds: uint (0),
+        identity: String ("")
+    ) DkimSigner !Error {
+        let pem = fs.read(key_path) ! throw .invalid("Cannot read DKIM key file '" + key_path + "'")
+        return DkimSigner.from_pem(domain, selector, pem, password, header_canon, body_canon, headers, expire_after_seconds, identity) !>
+    }
+
+    /// Creates a DKIM signer from an existing `crypto.PrivateKey` (RSA >= 1024-bit or Ed25519).
+    + static fn from_key(
+        domain: String,
+        selector: String,
+        key: crypto.PrivateKey,
+        header_canon: DkimCanonicalization (DkimCanonicalization.relaxed),
+        body_canon: DkimCanonicalization (DkimCanonicalization.relaxed),
+        headers: ?Array[String] (null),
+        expire_after_seconds: uint (0),
+        identity: String ("")
+    ) DkimSigner !Error {
+        check_dkim_token(domain, "domain") !>
+        check_dkim_token(selector, "selector") !>
+        if identity.length > 0 {
+            if has_line_break(identity) || has_nul(identity) || identity.contains_byte(';') {
+                throw .invalid("DKIM identity cannot contain semicolons, NUL or line breaks")
+            }
+        }
+        let alg = DkimAlgorithm.rsa_sha256
+        if key.key_type() == crypto.KeyType.rsa {
+            if key.bits() < 1024 : throw .invalid("DKIM RSA keys must be at least 1024 bits")
+            alg = DkimAlgorithm.rsa_sha256
+        } else if key.key_type() == crypto.KeyType.ed25519 {
+            alg = DkimAlgorithm.ed25519_sha256
+        } else {
+            throw .invalid("DKIM supports only RSA and Ed25519 private keys")
+        }
+
+        let hdrs = Array[String]{}
+        let src_hdrs = headers ?? default_dkim_headers()
+        let has_from = false
+        each src_hdrs as h {
+            if h.length == 0 || has_line_break(h) || h.contains_byte(':') || h.contains_byte(';') {
+                throw .invalid("'" + h + "' is not a valid DKIM header name")
+            }
+            let lower = h.lower()
+            if lower == "from" : has_from = true
+            hdrs.append(lower)
+        }
+        if !has_from : hdrs.prepend("from")
+
+        return DkimSigner {
+            domain: domain
+            selector: selector
+            algorithm: alg
+            header_canon: header_canon
+            body_canon: body_canon
+            headers: hdrs
+            expire_after_seconds: expire_after_seconds
+            identity: identity
+            key: key
+        }
+    }
+
+    /// Computes and returns the folded `DKIM-Signature: ...\r\n` header for `raw_message`
+    /// without copying the message body.
+    ///
+    /// Pass `timestamp` (Unix seconds) to override `t=`; null uses the current time.
+    + fn signature_header(raw_message: local &[u8], timestamp: ?uint (null)) String !Error {
+        let header_end, body_start = split_message_parts(raw_message)
+        let header_block = raw_message.view(0, header_end)
+        let body = raw_message.view(body_start, raw_message.length - body_start)
+
+        let body_hasher = DkimBodyHasher.new(this.body_canon)
+        body_hasher.feed(body)
+        let bh_b64 = body_hasher.finish_base64()
+        return this.sign_headers_with_bh(header_block, bh_b64, timestamp) !>
+    }
+
+    /// Returns `raw_message` with the computed `DKIM-Signature:` header prepended.
+    + fn sign(raw_message: local &[u8], timestamp: ?uint (null)) String !Error {
+        let sig_hdr = this.signature_header(raw_message, timestamp) !>
+        let out = ByteBuffer.new(sig_hdr.length + raw_message.length)
+        out.write(sig_hdr)
+        out.write(raw_message)
+        return out.into_string()
+    }
+
+    /// Streams the computed `DKIM-Signature:` header followed by `raw_message` directly into `out`
+    /// and returns total bytes written.
+    + fn sign_into(raw_message: local &[u8], out: io.Writer, timestamp: ?uint (null)) uint !Error {
+        let sig_hdr = this.signature_header(raw_message, timestamp) !>
+        let sw = StreamWriter.new(out)
+        sw.write(sig_hdr) !>
+        sw.write(raw_message) !>
+        sw.flush() !>
+        return sw.total
+    }
+
+    // Signs `header_block` using a precomputed base64 SHA-256 body hash (`bh_b64`).
+    // Used both by `signature_header` and by O(1)-memory streaming renders.
+    fn sign_headers_with_bh(header_block: local &[u8], bh_b64: String, timestamp: ?uint (null)) String !Error {
+        let parsed = parse_raw_headers(header_block)
+        let used = Array[bool]{}
+        each parsed as _ : used.append(false)
+
+        let signed_names = Array[String]{}
+        let signed_indices = Array[uint]{}
+        let signed_from = false
+
+        // Per RFC 6376 Section 5.4.2, multiple instances of a header are signed bottom-to-top
+        each this.headers as want {
+            let found_idx: ?uint = null
+            let k = parsed.length
+            while k > 0 {
+                k--
+                if (used.get(k) ! true) : continue
+                let h = parsed.get(k) ! continue
+                if eq_ignore_ascii_case(header_block.view(h.name_start, h.name_len), want) {
+                    found_idx = k
+                    break
+                }
+            }
+            if isset(found_idx) {
+                used.set(found_idx, true) _
+                signed_names.append(want)
+                signed_indices.append(found_idx)
+                if want == "from" : signed_from = true
+            }
+        }
+        if !signed_from : throw .invalid("Cannot DKIM-sign a message without a From header")
+
+        let now_sec = timestamp ?? (time.unix_ms() / 1000)
+        let alg_str = this.algorithm == DkimAlgorithm.ed25519_sha256 ? "ed25519-sha256" : "rsa-sha256"
+        let hc_str = this.header_canon == DkimCanonicalization.simple ? "simple" : "relaxed"
+        let bc_str = this.body_canon == DkimCanonicalization.simple ? "simple" : "relaxed"
+
+        // Build DKIM-Signature header up to empty `b=` (folded cleanly <= 76 chars)
+        let prefix = ByteBuffer.new(256)
+        prefix.write("DKIM-Signature: v=1; a=")
+        prefix.write(alg_str)
+        prefix.write("; c=")
+        prefix.write(hc_str)
+        prefix.write("/")
+        prefix.write(bc_str)
+        prefix.write("; d=")
+        prefix.write(this.domain)
+        prefix.write(";\r\n\ts=")
+        prefix.write(this.selector)
+        prefix.write("; t=")
+        prefix.write("%{now_sec}")
+        if this.expire_after_seconds > 0 {
+            let exp = now_sec + this.expire_after_seconds
+            prefix.write("; x=%{exp}")
+        }
+        if this.identity.length > 0 {
+            prefix.write("; i=")
+            prefix.write(this.identity)
+        }
+        prefix.write(";\r\n\th=")
+        let h_col: uint = 10 // tab (~8) + "h=" (2)
+        each signed_names as name, idx {
+            let sep_len: uint = idx > 0 ? 1 : 0
+            if idx > 0 {
+                if h_col + sep_len + name.length > 74 {
+                    prefix.write(":\r\n\t")
+                    h_col = 8
+                } else {
+                    prefix.write_byte(':')
+                    h_col++
+                }
+            }
+            prefix.write(name)
+            h_col += name.length
+        }
+        prefix.write(";\r\n\tbh=")
+        prefix.write(bh_b64)
+        prefix.write(";\r\n\tb=")
+        let sig_prefix = prefix.to_string()
+
+        // Canonicalize selected headers + the DKIM-Signature header (without trailing CRLF)
+        let to_sign = ByteBuffer.new(512)
+        each signed_indices as idx {
+            let h = parsed.get(idx) ! continue
+            let raw_hdr = header_block.view(h.start, h.len)
+            if this.header_canon == DkimCanonicalization.simple {
+                write_header_simple(to_sign, raw_hdr)
+                to_sign.write("\r\n")
+            } else {
+                write_header_relaxed(to_sign, raw_hdr)
+                to_sign.write("\r\n")
+            }
+        }
+        if this.header_canon == DkimCanonicalization.simple {
+            write_header_simple(to_sign, sig_prefix)
+        } else {
+            write_header_relaxed(to_sign, sig_prefix)
+        }
+
+        let raw_sig = ""
+        if this.algorithm == DkimAlgorithm.ed25519_sha256 {
+            // RFC 8463 Section 3.3: Ed25519 signs the 32-byte SHA-256 hash of canonicalized headers
+            let hdr_digest: [u8 x 32] = @undefined
+            crypto.hash_in(to_sign, .sha256, &hdr_digest)
+            raw_sig = this.key.sign(&hdr_digest, .ed25519) ! {
+                throw .invalid("DKIM Ed25519 signing failed")
+            }
+        } else {
+            raw_sig = this.key.sign(to_sign, .rsa_pkcs1_sha256) ! {
+                throw .invalid("DKIM RSA-SHA256 signing failed")
+            }
+        }
+        let sig_b64 = crypto.base64_encode(raw_sig)
+
+        // Append base64 signature folded at 64 chars per continuation line
+        let out = ByteBuffer.new(sig_prefix.length + sig_b64.length + 32)
+        out.write(sig_prefix)
+        let pos: uint = 0
+        let first_chunk: uint = 60
+        while pos < sig_b64.length {
+            let take = pos == 0 ? first_chunk : 64
+            if pos + take > sig_b64.length : take = sig_b64.length - pos
+            if pos > 0 : out.write("\r\n\t")
+            out.write(sig_b64.view(pos, take))
+            pos += take
+        }
+        out.write("\r\n")
+        return out.into_string()
+    }
+}
+
+// Streaming RFC 6376 body canonicalizer + SHA-256 hasher (O(1) memory for arbitrary body sizes).
+class DkimBodyHasher is io.Writer {
+    canon: DkimCanonicalization
+    sha: crypto.Sha256 (crypto.Sha256 {})
+    pending_empty_lines: uint (0)
+    pending_wsp: bool (false)
+    line_has_content: bool (false)
+    body_has_content: bool (false)
+    prev_cr: bool (false)
+
+    static fn new(canon: DkimCanonicalization) DkimBodyHasher {
+        return DkimBodyHasher { canon: canon }
+    }
+
+    + fn write(data: local &[u8]) uint !io.IoError {
+        this.feed(data)
+        return data.length
+    }
+
+    fn feed(data: local &[u8]) {
+        if this.canon == DkimCanonicalization.simple {
+            this.feed_simple(data)
+        } else {
+            this.feed_relaxed(data)
+        }
+    }
+
+    fn flush_empty_lines() {
+        while this.pending_empty_lines > 0 {
+            this.sha.update("\r\n")
+            this.pending_empty_lines--
+        }
+    }
+
+    fn feed_simple(data: local &[u8]) {
+        let i: uint = 0
+        let len = data.length
+        while i < len {
+            let ch = data[i]
+            if this.prev_cr {
+                this.prev_cr = false
+                if ch == '\n' {
+                    i++
+                    continue
+                }
+            }
+            if ch == '\r' || ch == '\n' {
+                if ch == '\r' : this.prev_cr = true
+                if this.line_has_content {
+                    this.sha.update("\r\n")
+                    this.line_has_content = false
+                } else {
+                    this.pending_empty_lines++
+                }
+                i++
+                continue
+            }
+            // Non-empty content on this line: flush any earlier empty lines
+            if !this.line_has_content {
+                this.flush_empty_lines()
+                this.line_has_content = true
+                this.body_has_content = true
+            }
+            // Fast path: hash contiguous span without CR or LF
+            let start = i
+            while i < len && data[i] != '\r' && data[i] != '\n' : i++
+            this.sha.update(data.view(start, i - start))
+        }
+    }
+
+    fn feed_relaxed(data: local &[u8]) {
+        let i: uint = 0
+        let len = data.length
+        while i < len {
+            let ch = data[i]
+            if this.prev_cr {
+                this.prev_cr = false
+                if ch == '\n' {
+                    i++
+                    continue
+                }
+            }
+            if ch == '\r' || ch == '\n' {
+                if ch == '\r' : this.prev_cr = true
+                // Trailing WSP at end of line is discarded in relaxed mode
+                this.pending_wsp = false
+                if this.line_has_content {
+                    this.sha.update("\r\n")
+                    this.line_has_content = false
+                } else {
+                    this.pending_empty_lines++
+                }
+                i++
+                continue
+            }
+            if ch == ' ' || ch == '\t' {
+                this.pending_wsp = true
+                i++
+                continue
+            }
+            // Non-WSP character on this line
+            if !this.line_has_content {
+                this.flush_empty_lines()
+                this.line_has_content = true
+                this.body_has_content = true
+            }
+            if this.pending_wsp {
+                this.sha.update(" ")
+                this.pending_wsp = false
+            }
+            // Fast path: hash contiguous span of non-WSP, non-CR/LF bytes
+            let start = i
+            while i < len && data[i] != '\r' && data[i] != '\n' && data[i] != ' ' && data[i] != '\t' : i++
+            this.sha.update(data.view(start, i - start))
+        }
+    }
+
+    fn finish_base64() String {
+        if this.line_has_content {
+            this.sha.update("\r\n")
+            this.line_has_content = false
+        } else if !this.body_has_content && this.canon == DkimCanonicalization.simple {
+            // RFC 6376 Section 3.4.3: empty body canonicalizes to a single CRLF in simple mode;
+            // Section 3.4.4: empty body canonicalizes to "" (0 bytes) in relaxed mode.
+            this.sha.update("\r\n")
+        }
+        let digest: [u8 x 32] = @undefined
+        this.sha.finish(&digest)
+        return crypto.base64_encode(&digest)
+    }
+}
+
+struct RawHeader {
+    start: uint
+    len: uint
+    name_start: uint
+    name_len: uint
+}
+
+// Finds the split between header block and body (supports both CRLF and bare LF).
+// Returns (header_block_len, body_start_offset).
+fn split_message_parts(raw: local &[u8]) (uint, uint) {
+    let len = raw.length
+    let i: uint = 0
+    if len >= 2 && raw[0] == '\r' && raw[1] == '\n' : return (0, 2)
+    if len >= 1 && raw[0] == '\n' : return (0, 1)
+    while i < len {
+        if raw[i] == '\n' {
+            if i + 1 < len && raw[i + 1] == '\n' : return (i + 1, i + 2)
+            if i + 2 < len && raw[i + 1] == '\r' && raw[i + 2] == '\n' : return (i + 1, i + 3)
+        }
+        i++
+    }
+    return (len, len)
+}
+
+// Parses folded RFC 5322 headers from `block` without allocating substrings.
+fn parse_raw_headers(block: local &[u8]) Array[RawHeader] {
+    let result = Array[RawHeader]{}
+    let len = block.length
+    let i: uint = 0
+    while i < len {
+        let start = i
+        // Advance past first line and any folded continuation lines (starting with SP or HTAB)
+        while i < len {
+            while i < len && block[i] != '\n' : i++
+            if i < len : i++ // consume '\n'
+            if i < len && (block[i] == ' ' || block[i] == '\t') : continue
+            break
+        }
+        let end = i
+        while end > start && (block[end - 1] == '\n' || block[end - 1] == '\r') : end--
+        if end == start : continue
+        let colon = start
+        while colon < end && block[colon] != ':' : colon++
+        if colon == start || colon >= end : continue
+        let name_end = colon
+        while name_end > start && (block[name_end - 1] == ' ' || block[name_end - 1] == '\t') : name_end--
+        result.append(RawHeader {
+            start: start
+            len: end - start
+            name_start: start
+            name_len: name_end - start
+        })
+    }
+    return result
+}
+
+// Writes one header verbatim, normalizing any bare LF to CRLF (RFC 6376 Section 3.4.1)
+fn write_header_simple(out: ByteBuffer, hdr: local &[u8]) {
+    let i: uint = 0
+    while i < hdr.length {
+        let ch = hdr[i]
+        if ch == '\r' {
+            out.write("\r\n")
+            if i + 1 < hdr.length && hdr[i + 1] == '\n' : i++
+            i++
+            continue
+        }
+        if ch == '\n' {
+            out.write("\r\n")
+            i++
+            continue
+        }
+        out.write_byte(ch)
+        i++
+    }
+}
+
+// Canonicalizes one header per RFC 6376 Section 3.4.2 (`relaxed`) without trailing CRLF
+fn write_header_relaxed(out: ByteBuffer, hdr: local &[u8]) {
+    let len = hdr.length
+    let colon: uint = 0
+    while colon < len && hdr[colon] != ':' : colon++
+    // Lowercase header name, stripping any trailing WSP before ':'
+    let name_end = colon
+    while name_end > 0 && (hdr[name_end - 1] == ' ' || hdr[name_end - 1] == '\t') : name_end--
+    let i: uint = 0
+    while i < name_end {
+        let ch = hdr[i]
+        if ch >= 'A' && ch <= 'Z' : ch += 32
+        out.write_byte(ch)
+        i++
+    }
+    out.write_byte(':')
+    if colon >= len : return
+    i = colon + 1
+    // Unfold CRLF+WSP, skip leading WSP, compress internal WSP runs to single SP, strip trailing WSP
+    let started = false
+    let pending_space = false
+    while i < len {
+        let ch = hdr[i]
+        if ch == '\r' || ch == '\n' {
+            i++
+            continue
+        }
+        if ch == ' ' || ch == '\t' {
+            if started : pending_space = true
+            i++
+            continue
+        }
+        if pending_space {
+            out.write_byte(' ')
+            pending_space = false
+        }
+        out.write_byte(ch)
+        started = true
+        i++
+    }
+}
+
+fn check_dkim_token(value: String, label: String) !Error {
+    if value.length == 0 || value.length > 255 : throw .invalid("DKIM " + label + " cannot be empty or longer than 255 bytes")
+    each value as ch {
+        let ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '-' || ch == '_'
+        if !ok : throw .invalid("'" + value + "' is not a valid DKIM " + label)
+    }
+}

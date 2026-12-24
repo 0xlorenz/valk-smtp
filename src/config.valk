@@ -31,6 +31,43 @@ use valk.url
     xoauth2
     /// `AUTH OAUTHBEARER` (RFC 7628); uses `password` as the bearer access token.
     oauthbearer
+    /// `AUTH EXTERNAL` (RFC 4422), authenticating via TLS client certificate; `username` is an
+    /// optional authorization identity (may be empty).
+    external
+}
+
+/// What part of the original message a DSN (RFC 3461) bounce should include.
++ enum DsnReturn {
+    /// Do not send a `RET` parameter.
+    none
+    /// `RET=FULL`: return the full message.
+    full
+    /// `RET=HDRS`: return headers only.
+    hdrs
+}
+
+/// Delivery Status Notification parameters (RFC 3461) sent on `MAIL FROM` and `RCPT TO`
+/// when the server advertises `DSN`.
++ class DsnOptions {
+    /// Whether bounces return the full message (`full`), headers only (`hdrs`), or server default (`none`).
+    + ret: DsnReturn (DsnReturn.none)
+    /// Envelope identifier (`ENVID=`), automatically xtext-encoded (up to 100 encoded bytes).
+    + envid: String ("")
+    /// `NOTIFY=NEVER`: never send a DSN (cannot be combined with success/failure/delay).
+    + notify_never: bool (false)
+    /// Include `SUCCESS` in `NOTIFY=`.
+    + notify_success: bool (false)
+    /// Include `FAILURE` in `NOTIFY=`.
+    + notify_failure: bool (false)
+    /// Include `DELAY` in `NOTIFY=`.
+    + notify_delay: bool (false)
+    /// Original recipient (`ORCPT=`). An address like `bob@example.com` is sent as `rfc822;bob@example.com`.
+    + orcpt: String ("")
+
+    /// Returns whether any DSN parameter is configured.
+    + fn is_active() bool {
+        return this.ret != DsnReturn.none || this.envid.length > 0 || this.notify_never || this.notify_success || this.notify_failure || this.notify_delay || this.orcpt.length > 0
+    }
 }
 
 /// TLS settings for a connection.
@@ -101,6 +138,8 @@ use valk.url
     /// Optional debug log callback receiving each protocol line (`C: ...` / `S: ...`) with
     /// credentials redacted. When set, replaces stdout `println` output.
     + on_debug: ?fn(String)() (null)
+    /// Optional default DKIM signer applied to messages sent with this config (overridden by `Message.dkim`).
+    + dkim: ?DkimSigner (null)
     /// TLS settings, used by every security mode but `plain`.
     + tls: TlsOptions (TlsOptions {})
 
@@ -119,7 +158,7 @@ use valk.url
 /// the server has to offer. The URL may carry the credentials:
 /// `smtp://user%40example.com:secret@smtp.example.com:587`. The query string can set
 /// `security` (`plain`, `starttls`, `starttls_optional` or `tls`), `verify` (`true`/`false`/`1`/`0`),
-/// `auth` (`auto`, `plain`, `login`, `cram_md5`, `xoauth2` or `oauthbearer`), `helo_name`,
+/// `auth` (`auto`, `plain`, `login`, `cram_md5`, `xoauth2`, `oauthbearer` or `external`), `helo_name`,
 /// `allow_insecure_auth` (`true`/`false`/`1`/`0`), `timeout_ms`, `server_name`, `ca_file`,
 /// and `pipelining` (`true`/`false`/`1`/`0`).
 ///
@@ -164,6 +203,7 @@ use valk.url
             else if value == "cram_md5" || value == "cram-md5" : config.auth = AuthMethod.cram_md5
             else if value == "xoauth2" : config.auth = AuthMethod.xoauth2
             else if value == "oauthbearer" : config.auth = AuthMethod.oauthbearer
+            else if value == "external" : config.auth = AuthMethod.external
             else : throw .invalid("'" + value + "' is not a login mechanism")
         } else if key == "helo_name" {
             config.helo_name = value

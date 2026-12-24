@@ -1,0 +1,297 @@
+use smtp
+use valk.crypto
+use valk.fs
+
+fn trim_wsp(s: String) String {
+    let start: uint = 0
+    let end = s.length
+    while start < end && (s[start] == ' ' || s[start] == '\t') : start++
+    while end > start && (s[end - 1] == ' ' || s[end - 1] == '\t') : end--
+    return s.range(start, end - start)
+}
+
+fn rtrim_wsp(s: String) String {
+    let end = s.length
+    while end > 0 && (s[end - 1] == ' ' || s[end - 1] == '\t') : end--
+    return s.range(0, end)
+}
+
+// Independent RFC 6376 / RFC 8463 DKIM verifier helper for tests:
+// extracts tags from the leading DKIM-Signature header, recomputes canonicalized headers & body,
+// and verifies the cryptographic signature against `pub_key`.
+fn verify_dkim_message(signed: String, pub_key: crypto.PublicKey) bool {
+    let hdr_end = signed.index_of("\r\n\r\n") ! return false
+    let header_block = signed.range(0, hdr_end + 2)
+    let body = signed.range(hdr_end + 4, signed.length - hdr_end - 4)
+
+    // Parse all top-level headers (preserving raw lines)
+    let raw_headers = Array[String]{}
+    let pos: uint = 0
+    while pos < header_block.length {
+        let start = pos
+        while pos < header_block.length {
+            let nl = header_block.index_of("\r\n", pos) ! header_block.length
+            pos = nl + 2
+            if pos < header_block.length && (header_block[pos] == ' ' || header_block[pos] == '\t') : continue
+            break
+        }
+        raw_headers.append(header_block.range(start, pos - start - 2))
+    }
+    if raw_headers.length == 0 : return false
+    let dkim_raw = raw_headers.get(0) ! return false
+    if !dkim_raw.starts_with("DKIM-Signature:") : return false
+
+    // Extract tags from unfolded DKIM-Signature value
+    let dkim_val = dkim_raw.range(15, dkim_raw.length - 15).replace("\r\n", "")
+    let tags = Map[String]{}
+    each dkim_val.split(";") as part {
+        let eq = part.index_of_byte('=') ! continue
+        let k = trim_wsp(part.range(0, eq))
+        let v = trim_wsp(part.range(eq + 1, part.length - eq - 1))
+        tags.set(k, v)
+    }
+    let alg = tags.get("a") ! return false
+    let canon = tags.get("c") ! "simple/simple"
+    let h_list = tags.get("h") ! return false
+    let bh = (tags.get("bh") ! return false).replace(" ", "").replace("\t", "")
+    let b_b64 = (tags.get("b") ! return false).replace(" ", "").replace("\t", "")
+
+    let c_parts = canon.split("/")
+    let h_canon = c_parts.get(0) ! "simple"
+    let b_canon = c_parts.get(1) ! "simple"
+
+    // 1. Independently verify body hash (bh=)
+    let canon_body = canon_test_body(body, b_canon == "relaxed")
+    let expected_bh = crypto.base64_encode(crypto.hash(canon_body, .sha256))
+    if expected_bh != bh : return false
+
+    // 2. Independently canonicalize signed headers (bottom-to-top per RFC 6376 §5.4.2)
+    let used = Array[bool]{}
+    each raw_headers as _ : used.append(false)
+    used.set(0, true) _ // skip DKIM-Signature itself while selecting h= headers
+
+    let signing_input = ByteBuffer.new()
+    each h_list.split(":") as name {
+        let want = trim_wsp(name).lower()
+        let k = raw_headers.length
+        while k > 1 {
+            k--
+            if (used.get(k) ! true) : continue
+            let hdr = raw_headers.get(k) ! continue
+            let colon = hdr.index_of_byte(':') ! continue
+            if trim_wsp(hdr.range(0, colon)).lower() == want {
+                used.set(k, true) _
+                signing_input.write(h_canon == "relaxed" ? canon_test_header_relaxed(hdr) : hdr)
+                signing_input.write("\r\n")
+                break
+            }
+        }
+    }
+    // Strip signature value after `\tb=` from DKIM-Signature header
+    let b_idx = dkim_raw.index_of("\tb=") ! return false
+    let dkim_no_b = dkim_raw.range(0, b_idx + 3)
+    signing_input.write(h_canon == "relaxed" ? canon_test_header_relaxed(dkim_no_b) : dkim_no_b)
+
+    let sig_bytes = crypto.base64_decode(b_b64) ! return false
+    if alg == "ed25519-sha256" {
+        let digest = crypto.hash(signing_input, .sha256)
+        return pub_key.verify(digest, sig_bytes, .ed25519)
+    }
+    return pub_key.verify(signing_input, sig_bytes, .rsa_pkcs1_sha256)
+}
+
+fn canon_test_header_relaxed(hdr: String) String {
+    let colon = hdr.index_of_byte(':') ! return hdr
+    let name = trim_wsp(hdr.range(0, colon)).lower()
+    let val = hdr.range(colon + 1, hdr.length - colon - 1).replace("\r\n", "")
+    let out = ByteBuffer.new(val.length)
+    let started = false
+    let pending_sp = false
+    each val as ch {
+        if ch == ' ' || ch == '\t' {
+            if started : pending_sp = true
+        } else {
+            if pending_sp {
+                out.write_byte(' ')
+                pending_sp = false
+            }
+            out.write_byte(ch)
+            started = true
+        }
+    }
+    return name + ":" + out.into_string()
+}
+
+fn canon_test_body(body: String, relaxed: bool) String {
+    let lines = body.replace("\r\n", "\n").split("\n")
+    // If body ended with \n, split produces a trailing empty element representing nothing after final CRLF
+    if body.ends_with("\n") && lines.length > 0 {
+        lines.pop_last() _
+    }
+    let cleaned = Array[String]{}
+    each lines as line {
+        if relaxed {
+            let trimmed = rtrim_wsp(line)
+            let out = ByteBuffer.new(trimmed.length)
+            let in_wsp = false
+            each trimmed as ch {
+                if ch == ' ' || ch == '\t' {
+                    if !in_wsp {
+                        out.write_byte(' ')
+                        in_wsp = true
+                    }
+                } else {
+                    out.write_byte(ch)
+                    in_wsp = false
+                }
+            }
+            cleaned.append(out.into_string())
+        } else {
+            cleaned.append(line)
+        }
+    }
+    while cleaned.length > 0 && (cleaned.get(cleaned.length - 1) ! "x").length == 0 {
+        cleaned.pop_last() _
+    }
+    if cleaned.length == 0 {
+        return relaxed ? "" : "\r\n"
+    }
+    return cleaned.join("\r\n") + "\r\n"
+}
+
+test "DKIM: RSA-SHA256 all canonicalization modes and verification" {
+    let key = crypto.PrivateKey.generate_rsa(2048) ! { assert(false) return }
+    let pub = key.public_key() ! { assert(false) return }
+
+    let raw = "From: Ada <ada@example.com>\r\nTo: bob@example.com\r\nSubject:   Hello\t\tWorld  \r\nDate: Tue, 22 Sep 2026 14:07:09 +0000\r\n\r\nHello   world  \r\n\r\nSecond\t\tline\r\n\r\n\r\n"
+
+    let modes = Array[Array[smtp.DkimCanonicalization]]{
+        .{ smtp.DkimCanonicalization.relaxed, smtp.DkimCanonicalization.relaxed },
+        .{ smtp.DkimCanonicalization.simple, smtp.DkimCanonicalization.simple },
+        .{ smtp.DkimCanonicalization.relaxed, smtp.DkimCanonicalization.simple },
+        .{ smtp.DkimCanonicalization.simple, smtp.DkimCanonicalization.relaxed },
+    }
+    each modes as pair {
+        let hc = pair.get(0) ! smtp.DkimCanonicalization.relaxed
+        let bc = pair.get(1) ! smtp.DkimCanonicalization.relaxed
+        let signer = smtp.DkimSigner.from_key("example.com", "sel1", key, hc, bc, null, 3600, "@example.com") ! { println(E.message) assert(false) return }
+        assert(signer.algorithm == smtp.DkimAlgorithm.rsa_sha256)
+        let signed = signer.sign(raw, 1700000000) ! { println(E.message) assert(false) return }
+        assert(signed.contains("d=example.com;"))
+        assert(signed.contains("s=sel1;"))
+        assert(signed.contains("t=1700000000; x=1700003600; i=@example.com;"))
+        assert(verify_dkim_message(signed, pub))
+        // Tampering with body breaks verification
+        assert(!verify_dkim_message(signed.replace("Hello   world", "Hello   WORLD"), pub))
+    }
+}
+
+test "DKIM: Ed25519-SHA256 (RFC 8463) signing and verification" {
+    let key = crypto.PrivateKey.generate_ed25519() ! { assert(false) return }
+    let pub = key.public_key() ! { assert(false) return }
+
+    let signer = smtp.DkimSigner.from_key("example.com", "ed1", key) ! { println(E.message) assert(false) return }
+    assert(signer.algorithm == smtp.DkimAlgorithm.ed25519_sha256)
+    let raw = "From: ada@example.com\r\nTo: bob@example.com\r\nSubject: Ed25519 test\r\n\r\nSigned with Ed25519.\r\n"
+    let signed = signer.sign(raw, 1700000000) ! { println(E.message) assert(false) return }
+    assert(signed.contains("a=ed25519-sha256;"))
+    assert(verify_dkim_message(signed, pub))
+
+    // sign_into matches sign byte-for-byte
+    let buf = ByteBuffer.new()
+    let written = signer.sign_into(raw, buf, 1700000000) ! { assert(false) return }
+    assert(written == buf.length && buf.into_string() == signed)
+}
+
+test "DKIM: empty body hash RFC 6376 vectors (relaxed vs simple)" {
+    let key = crypto.PrivateKey.generate_ed25519() ! { assert(false) return }
+    let pub = key.public_key() ! { assert(false) return }
+    let raw = "From: ada@example.com\r\nTo: bob@example.com\r\n\r\n   \r\n\r\n"
+
+    let s_rel = smtp.DkimSigner.from_key("example.com", "r", key, .relaxed, .relaxed) ! { assert(false) return }
+    let out_rel = s_rel.sign(raw, 1700000000) ! { assert(false) return }
+    // SHA-256("") = 47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=
+    assert(out_rel.contains("bh=47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=;"))
+    assert(verify_dkim_message(out_rel, pub))
+
+    let raw_empty = "From: ada@example.com\r\nTo: bob@example.com\r\n\r\n\r\n\r\n"
+    let s_sim = smtp.DkimSigner.from_key("example.com", "s", key, .simple, .simple) ! { assert(false) return }
+    let out_sim = s_sim.sign(raw_empty, 1700000000) ! { assert(false) return }
+    // SHA-256("\r\n") = frcCV1k9oG9oKj3dpUqdJg1PxRT2RSN/XKdLCPjaYaY=
+    assert(out_sim.contains("bh=frcCV1k9oG9oKj3dpUqdJg1PxRT2RSN/XKdLCPjaYaY=;"))
+    assert(verify_dkim_message(out_sim, pub))
+}
+
+test "DKIM: Message.dkim, streaming file attachments, and Config.dkim over SMTP" {
+    let signer = smtp.DkimSigner.from_file("example.com", "mail", test_key()) ! { println(E.message) assert(false) return }
+    let pem = (fs.read(test_key()) ! "")
+    let key = crypto.PrivateKey.from_pem(pem) ! { assert(false) return }
+    let pub = key.public_key() ! { assert(false) return }
+
+    // Also test encrypted PEM key loading
+    let enc_signer = smtp.DkimSigner.from_file("example.com", "enc", test_asset("key-encrypted.pem"), "secret") ! { println(E.message) assert(false) return }
+    assert(enc_signer.selector == "enc")
+
+    // 1. Message.dkim on normal message
+    let m1 = basic()
+    m1.html = "<p>Signed HTML</p>"
+    m1.dkim = signer
+    let r1 = m1.render() ! { println(E.message) assert(false) return }
+    assert(wire_safe(r1))
+    assert(r1.starts_with("DKIM-Signature:"))
+    assert(verify_dkim_message(r1, pub))
+
+    // 2. Message.dkim with streaming disk file attachment (two-pass O(1) memory path)
+    let m2 = basic()
+    m2.attach_file_stream(test_cert()) ! { assert(false) return }
+    m2.dkim = signer
+    let buf = ByteBuffer.new()
+    let written = m2.render_into(buf) ! { println(E.message) assert(false) return }
+    assert(written == buf.length)
+    let r2 = buf.into_string()
+    assert(wire_safe(r2))
+    assert(r2.starts_with("DKIM-Signature:"))
+    assert(verify_dkim_message(r2, pub))
+
+    // 3. Config.dkim signs automatically on Client.send (both normal & streaming)
+    let fake = fake_server()
+    let running = co serve(fake)
+    let cfg = fake_config(fake)
+    cfg.dkim = signer
+    let client = smtp.connect_with(cfg) ! { assert(false) return }
+    let m3 = smtp.Message { from: "ada@example.com", to: .{ "bob@example.com" }, subject: "Auto DKIM", text: "Hello!" }
+    client.send(m3) ! { println(E.message) assert(false) return }
+    let m4 = smtp.Message { from: "ada@example.com", to: .{ "bob@example.com" }, subject: "Auto DKIM Stream", text: "File!" }
+    m4.attach_file_stream(test_cert()) ! { assert(false) return }
+    client.send(m4) ! { println(E.message) assert(false) return }
+    client.close()
+    assert(await running == "ok")
+    assert(fake.messages.length == 2)
+    assert(verify_dkim_message(fake.messages.get(0) ! "", pub))
+    assert(verify_dkim_message(fake.messages.get(1) ! "", pub))
+}
+
+test "DKIM: invalid inputs are rejected" {
+    let key = crypto.PrivateKey.generate_ed25519() ! { assert(false) return }
+    smtp.DkimSigner.from_key("", "sel", key) ! { assert(E is .invalid) }
+    smtp.DkimSigner.from_key("example.com", "bad sel", key) ! { assert(E is .invalid) }
+    smtp.DkimSigner.from_key("example.com", "sel", key, .relaxed, .relaxed, null, 0, "a;b") ! { assert(E is .invalid) }
+    smtp.DkimSigner.from_pem("example.com", "sel", "not a pem") ! { assert(E is .invalid) }
+    smtp.DkimSigner.from_file("example.com", "sel", __DIR__ + "/assets/missing.pem") ! { assert(E is .invalid) }
+    let ec_key = crypto.PrivateKey.generate_ec() ! { assert(false) return }
+    smtp.DkimSigner.from_key("example.com", "sel", ec_key) ! { assert(E is .invalid) }
+
+    // Missing From header rejected
+    let signer = smtp.DkimSigner.from_key("example.com", "sel", key) ! { assert(false) return }
+    signer.sign("To: bob@example.com\r\nSubject: No From\r\n\r\nHi\r\n") ! { assert(E is .invalid) }
+}
+
+test "DKIM: duplicate headers signed bottom-to-top per RFC 6376" {
+    let key = crypto.PrivateKey.generate_ed25519() ! { assert(false) return }
+    let pub = key.public_key() ! { assert(false) return }
+    let signer = smtp.DkimSigner.from_key("example.com", "dup", key, .relaxed, .relaxed, .{ "from", "x-note", "x-note" }) ! { assert(false) return }
+    let raw = "From: ada@example.com\r\nX-Note: first\r\nX-Note: second\r\n\r\nBody\r\n"
+    let signed = signer.sign(raw, 1700000000) ! { assert(false) return }
+    assert(signed.contains("h=from:x-note:x-note;"))
+    assert(verify_dkim_message(signed, pub))
+}

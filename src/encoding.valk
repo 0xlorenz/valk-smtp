@@ -1,10 +1,11 @@
 use valk.crypto
 use valk.io
+use valk.time
 
 // Header lines are folded to stay within this many characters. RFC 5322 asks for 78, and
 // RFC 2047 for 76 on lines that carry encoded-words, so 76 serves both.
 value LINE_LIMIT (76)
-// Bytes of text per encoded-word: 52 base64 characters, 64 with the `=?utf-8?B?` and `?=`
+// Bytes of text per B-encoded word: 52 base64 characters, 64 with the `=?utf-8?B?` and `?=`
 value WORD_BYTES (39)
 // The hard limit of RFC 5322 for any line, without its CRLF
 value MAX_LINE_LENGTH (998)
@@ -13,15 +14,45 @@ value STREAM_BUF_SIZE (8192)
 // Input bytes per base64 MIME line (57 bytes -> 76 base64 characters)
 value BASE64_LINE_BYTES (57)
 
-// Buffered writer over an `io.Writer` that batches small writes and tracks total bytes emitted
+/// How non-ASCII header values (subject, display names, custom headers) are encoded per RFC 2047.
++ enum HeaderEncoding {
+    /// Base64 encoded-words (`=?utf-8?B?...?=`). The default.
+    base64
+    /// Quoted-Printable encoded-words (`=?utf-8?Q?...?=`).
+    quoted_printable
+    /// Picks Q-encoding when mostly ASCII and B-encoding otherwise.
+    auto
+}
+
+// Buffered writer over an `io.Writer` that fast-paths `ByteBuffer` directly without an extra
+// buffer copy, and batches small writes for other writers while tracking total bytes emitted.
 class StreamWriter {
     out: io.Writer
-    buf: ByteBuffer (.new(STREAM_BUF_SIZE))
+    direct: ?ByteBuffer (null)
+    buf: ?ByteBuffer (null)
     total: uint (0)
+
+    static fn new(out: io.Writer) StreamWriter {
+        match out {
+            ByteBuffer as bb => {
+                return StreamWriter { out: out, direct: bb }
+            }
+            default => {
+                return StreamWriter { out: out, buf: ByteBuffer.new(STREAM_BUF_SIZE) }
+            }
+        }
+    }
 
     fn write(data: local &[u8]) !Error {
         if data.length == 0 : return
-        if this.buf.length + data.length > STREAM_BUF_SIZE {
+        let direct = this.direct
+        if isset(direct) {
+            direct.write(data)
+            this.total += data.length
+            return
+        }
+        let buf = this.buf ?? return
+        if buf.length + data.length > STREAM_BUF_SIZE {
             this.flush() !>
             if data.length >= STREAM_BUF_SIZE {
                 write_all_smtp(this.out, data) !>
@@ -29,20 +60,28 @@ class StreamWriter {
                 return
             }
         }
-        this.buf.write(data)
+        buf.write(data)
         this.total += data.length
     }
 
     fn write_byte(ch: u8) !Error {
-        if this.buf.length >= STREAM_BUF_SIZE : this.flush() !>
-        this.buf.write_byte(ch)
+        let direct = this.direct
+        if isset(direct) {
+            direct.write_byte(ch)
+            this.total++
+            return
+        }
+        let buf = this.buf ?? return
+        if buf.length >= STREAM_BUF_SIZE : this.flush() !>
+        buf.write_byte(ch)
         this.total++
     }
 
     fn flush() !Error {
-        if this.buf.length == 0 : return
-        write_all_smtp(this.out, this.buf) !>
-        this.buf.clear()
+        let buf = this.buf
+        if !isset(buf) || buf.length == 0 : return
+        write_all_smtp(this.out, buf) !>
+        buf.clear()
     }
 }
 
@@ -78,11 +117,11 @@ fn write_folded(out: StreamWriter, name: String, tokens: Array[String]) !Error {
 
 // The tokens of free text such as a subject: its words when it is plain printable ASCII,
 // encoded-words otherwise
-fn text_tokens(text: String) Array[String] {
-    if needs_encoding(text) : return encoded_words(text)
+fn text_tokens(text: String, encoding: HeaderEncoding (HeaderEncoding.base64)) Array[String] {
+    if needs_encoding(text) : return encoded_words_with(text, encoding)
     let words = text.split(" ")
     each words as word {
-        if word.length > MAX_LINE_LENGTH - 100 : return encoded_words(text)
+        if word.length > MAX_LINE_LENGTH - 100 : return encoded_words_with(text, encoding)
     }
     return words
 }
@@ -96,7 +135,19 @@ fn needs_encoding(text: String) bool {
     return text.contains("=?")
 }
 
-// RFC 2047 encoded-words of UTF-8 text, split on character boundaries so that every word
+fn encoded_words_with(text: String, encoding: HeaderEncoding) Array[String] {
+    if encoding == HeaderEncoding.quoted_printable : return encoded_words_q(text)
+    if encoding == HeaderEncoding.auto {
+        let escaped: uint = 0
+        each text as ch {
+            if !is_q_literal(ch) && ch != ' ' : escaped++
+        }
+        if escaped * 4 <= text.length : return encoded_words_q(text)
+    }
+    return encoded_words(text)
+}
+
+// RFC 2047 B-encoded words of UTF-8 text, split on character boundaries so every word
 // decodes on its own
 fn encoded_words(text: String) Array[String] {
     let words = Array[String]{}
@@ -115,6 +166,62 @@ fn encoded_words(text: String) Array[String] {
         start = end
     }
     if words.length == 0 : words.append("=?utf-8?B??=")
+    return words
+}
+
+fn is_q_literal(ch: u8) bool {
+    return ch >= 0x21 && ch <= 0x7e && ch != '=' && ch != '?' && ch != '_'
+}
+
+// RFC 2047 Q-encoded words of UTF-8 text, <= 75 chars per word, split on UTF-8 boundaries
+fn encoded_words_q(text: String) Array[String] {
+    let words = Array[String]{}
+    // `=?utf-8?Q?` (10) + `?=` (2) = 12 overhead; 75 - 12 = 63 payload chars max
+    let max_payload: uint = 63
+    let i: uint = 0
+    let buf = ByteBuffer.new(75)
+    while i < text.length {
+        buf.clear()
+        buf.write("=?utf-8?Q?")
+        let used: uint = 0
+        while i < text.length {
+            // Determine UTF-8 sequence length so we never split a multi-byte character
+            let seq_len: uint = 1
+            let b0 = text[i]
+            if (b0 & 0xe0) == 0xc0 : seq_len = 2
+            else if (b0 & 0xf0) == 0xe0 : seq_len = 3
+            else if (b0 & 0xf8) == 0xf0 : seq_len = 4
+            if i + seq_len > text.length : seq_len = text.length - i
+
+            let cost: uint = 0
+            let k: uint = 0
+            while k < seq_len {
+                let ch = text[i + k]
+                cost += (is_q_literal(ch) || ch == ' ') ? 1 : 3
+                k++
+            }
+            if used > 0 && used + cost > max_payload : break
+            k = 0
+            while k < seq_len {
+                let ch = text[i + k]
+                if ch == ' ' {
+                    buf.write_byte('_')
+                } else if is_q_literal(ch) {
+                    buf.write_byte(ch)
+                } else {
+                    buf.write_byte('=')
+                    buf.write_byte(hex_upper(ch >> 4))
+                    buf.write_byte(hex_upper(ch & 0x0f))
+                }
+                k++
+            }
+            used += cost
+            i += seq_len
+        }
+        buf.write("?=")
+        words.append(buf.to_string())
+    }
+    if words.length == 0 : words.append("=?utf-8?Q??=")
     return words
 }
 
@@ -446,13 +553,47 @@ fn rfc2231_tokens(param_name: String, text: String) Array[String] {
     return tokens
 }
 
+// RFC 3461 Section 4 xtext encoding for DSN parameters (`ENVID`, `ORCPT`).
+// Printable ASCII 0x21..0x7e except '+' and '=' pass through unchanged; all others become '+XX'.
+fn xtext_encode(data: local &[u8]) String {
+    let needs = false
+    each data as ch {
+        if ch < 0x21 || ch > 0x7e || ch == '+' || ch == '=' {
+            needs = true
+            break
+        }
+    }
+    if !needs : return data.to_string()
+    let out = ByteBuffer.new(data.length + 16)
+    each data as ch {
+        if ch >= 0x21 && ch <= 0x7e && ch != '+' && ch != '=' {
+            out.write_byte(ch)
+        } else {
+            out.write_byte('+')
+            out.write_byte(hex_upper(ch >> 4))
+            out.write_byte(hex_upper(ch & 0x0f))
+        }
+    }
+    return out.into_string()
+}
+
 // Random text for boundaries and message ids
 fn random_hex(bytes: uint) String {
     return crypto.hex_encode(crypto.random_bytes(bytes))
 }
 
-fn has_line_break(text: String) bool {
-    return text.contains_byte('\r') || text.contains_byte('\n')
+fn has_line_break(text: local &[u8]) bool {
+    each text as ch {
+        if ch == '\r' || ch == '\n' : return true
+    }
+    return false
+}
+
+fn has_nul(data: local &[u8]) bool {
+    each data as ch {
+        if ch == 0 : return true
+    }
+    return false
 }
 
 fn has_non_ascii(data: local &[u8]) bool {
@@ -460,4 +601,83 @@ fn has_non_ascii(data: local &[u8]) bool {
         if ch > 0x7f : return true
     }
     return false
+}
+
+fn eq_ignore_ascii_case(a: local &[u8], b: local &[u8]) bool {
+    if a.length != b.length : return false
+    let i: uint = 0
+    while i < a.length {
+        let ca = a[i]
+        let cb = b[i]
+        if ca >= 'A' && ca <= 'Z' : ca += 32
+        if cb >= 'A' && cb <= 'Z' : cb += 32
+        if ca != cb : return false
+        i++
+    }
+    return true
+}
+
+/// Writes `date` in RFC 5322 format (`Tue, 22 Sep 2026 14:07:09 +0000`, 31 bytes) directly into
+/// `out` without allocating and returns the bytes written.
+///
+/// `out` must hold at least 31 bytes; panics if smaller.
++ fn format_date_in(date: time.DateTime, out: local mut &[u8]) uint {
+    if out.length < 31 : panic("format_date_in needs at least 31 bytes")
+    let day_names = "MonTueWedThuFriSatSun"
+    let month_names = "JanFebMarAprMayJunJulAugSepOctNovDec"
+    let dow = date.day_of_week()
+    let d_off: uint = (dow >= 1 && dow <= 7) ? ((dow - 1).to(uint) * 3) : 0
+    let mon = date.month()
+    let m_off: uint = (mon >= 1 && mon <= 12) ? ((mon - 1).to(uint) * 3) : 0
+
+    out[0] = day_names[d_off]
+    out[1] = day_names[d_off + 1]
+    out[2] = day_names[d_off + 2]
+    out[3] = ','
+    out[4] = ' '
+    let day = date.day()
+    out[5] = ('0' + (day / 10) % 10).to(u8)
+    out[6] = ('0' + day % 10).to(u8)
+    out[7] = ' '
+    out[8] = month_names[m_off]
+    out[9] = month_names[m_off + 1]
+    out[10] = month_names[m_off + 2]
+    out[11] = ' '
+    let year = date.year()
+    let y: uint = year < 0 ? 0 : year.to(uint)
+    out[12] = ('0' + (y / 1000) % 10).to(u8)
+    out[13] = ('0' + (y / 100) % 10).to(u8)
+    out[14] = ('0' + (y / 10) % 10).to(u8)
+    out[15] = ('0' + y % 10).to(u8)
+    out[16] = ' '
+    let hour = date.hour()
+    out[17] = ('0' + (hour / 10) % 10).to(u8)
+    out[18] = ('0' + hour % 10).to(u8)
+    out[19] = ':'
+    let minute = date.minute()
+    out[20] = ('0' + (minute / 10) % 10).to(u8)
+    out[21] = ('0' + minute % 10).to(u8)
+    out[22] = ':'
+    let second = date.second()
+    out[23] = ('0' + (second / 10) % 10).to(u8)
+    out[24] = ('0' + second % 10).to(u8)
+    out[25] = ' '
+    let offset = date.utc_offset()
+    out[26] = offset < 0 ? '-' : '+'
+    let mins: uint = ((offset < 0 ? -offset : offset) / 60).to(uint)
+    let oh = mins / 60
+    let om = mins % 60
+    out[27] = ('0' + (oh / 10) % 10).to(u8)
+    out[28] = ('0' + oh % 10).to(u8)
+    out[29] = ('0' + (om / 10) % 10).to(u8)
+    out[30] = ('0' + om % 10).to(u8)
+    return 31
+}
+
+/// The date as RFC 5322 writes it, such as `Tue, 22 Sep 2026 14:07:09 +0000`, with the offset
+/// of the zone the date is in.
++ fn format_date(date: time.DateTime) String {
+    let buf: [u8 x 31] = @undefined
+    let n = format_date_in(date, &buf)
+    return (&buf[0 .. n]).to_string()
 }

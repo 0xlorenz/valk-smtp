@@ -97,7 +97,38 @@
         return this.reply_code >= 500
     }
 
+    /// RFC 3463 enhanced status code at the start of `reply` (such as `"5.1.1"` or `"4.7.0"`),
+    /// or `""` when the server did not include one.
+    + get status_code: String {
+        return parse_enhanced_status_code(this.reply)
+    }
+
     + fn to_string() String $auto {
         return this.message
     }
+}
+
+// Parses a leading RFC 3463 enhanced status code (`class.subject.detail`, e.g. `5.7.1`)
+// without allocating; returns `""` when absent.
+fn parse_enhanced_status_code(reply: String) String {
+    let len = reply.length
+    if len < 5 : return ""
+    let c0 = reply[0]
+    if (c0 != '2' && c0 != '4' && c0 != '5') || reply[1] != '.' : return ""
+    let i: uint = 2
+    let subj_digits: uint = 0
+    while i < len && reply[i] >= '0' && reply[i] <= '9' && subj_digits < 3 {
+        i++
+        subj_digits++
+    }
+    if subj_digits == 0 || i >= len || reply[i] != '.' : return ""
+    i++
+    let det_digits: uint = 0
+    while i < len && reply[i] >= '0' && reply[i] <= '9' && det_digits < 3 {
+        i++
+        det_digits++
+    }
+    if det_digits == 0 : return ""
+    if i < len && reply[i] != ' ' && reply[i] != '\n' && reply[i] != '\r' : return ""
+    return reply.range(0, i)
 }

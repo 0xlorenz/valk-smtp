@@ -565,3 +565,130 @@ test "Rendering: allow_8bit emits 8bit transfer encoding" {
     assert(headers_of(rendered).contains("\r\nContent-Transfer-Encoding: 8bit\r\n"))
     assert(rendered.ends_with("\r\n\r\nGrüße aus Köln — café\r\n"))
 }
+
+test "Rendering: priority, list_unsubscribe, and one-click RFC 8058" {
+    let m = basic()
+    m.priority = smtp.Priority.high
+    m.list_unsubscribe = "<https://example.com/unsub?id=42>, <mailto:unsub@example.com>"
+    m.list_unsubscribe_one_click = true
+    let rendered = render(m)
+    assert(wire_safe(rendered))
+    let hdrs = headers_of(rendered)
+    assert(hdrs.contains("\r\nImportance: high\r\n"))
+    assert(hdrs.contains("\r\nX-Priority: 1\r\n"))
+    assert(hdrs.contains("\r\nList-Unsubscribe: <https://example.com/unsub?id=42>, <mailto:unsub@example.com>\r\n"))
+    assert(hdrs.contains("\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n"))
+
+    let m_low = basic()
+    m_low.priority = smtp.Priority.low
+    let r_low = render(m_low)
+    assert(headers_of(r_low).contains("\r\nImportance: low\r\n"))
+    assert(headers_of(r_low).contains("\r\nX-Priority: 5\r\n"))
+
+    let m_norm = basic()
+    m_norm.priority = smtp.Priority.normal
+    let r_norm = render(m_norm)
+    assert(headers_of(r_norm).contains("\r\nImportance: normal\r\n"))
+    assert(headers_of(r_norm).contains("\r\nX-Priority: 3\r\n"))
+
+    // Duplicate custom headers rejected when properties are set
+    let dup1 = basic()
+    dup1.priority = smtp.Priority.high
+    dup1.headers.set("X-Priority", "1")
+    dup1.render() ! { assert(E is .invalid) }
+    let dup2 = basic()
+    dup2.list_unsubscribe = "<mailto:u@example.com>"
+    dup2.headers.set("List-Unsubscribe", "<mailto:u@example.com>")
+    dup2.render() ! { assert(E is .invalid) }
+    // One-click without list_unsubscribe rejected
+    let no_unsub = basic()
+    no_unsub.list_unsubscribe_one_click = true
+    no_unsub.render() ! { assert(E is .invalid) }
+    // CRLF / NUL injection rejected
+    let evil = basic()
+    evil.list_unsubscribe = "<mailto:u@example.com>\r\nBcc: evil@example.com"
+    evil.render() ! { assert(E is .invalid) }
+}
+
+test "Rendering: calendar invite (text/calendar) standalone and multipart" {
+    let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nSUMMARY:Sync\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+
+    // 1. Standalone calendar message
+    let m1 = smtp.Message {
+        from: "ada@example.com"
+        to: .{ "bob@example.com" }
+        subject: "Invite"
+        calendar: ics
+    }
+    let r1 = render(m1)
+    assert(wire_safe(r1))
+    assert(headers_of(r1).contains("\r\nContent-Type: text/calendar; charset=utf-8; method=REQUEST\r\n"))
+    assert(r1.contains("BEGIN:VCALENDAR"))
+
+    // 2. Text + HTML + Calendar -> multipart/alternative with 3 parts
+    let m2 = basic()
+    m2.html = "<p>Join the sync</p>"
+    m2.calendar = ics
+    m2.calendar_method = "CANCEL"
+    let r2 = render(m2)
+    assert(wire_safe(r2))
+    assert(headers_of(r2).contains("\r\nContent-Type: multipart/alternative; boundary=\"=_"))
+    assert(r2.contains("Content-Type: text/plain; charset=utf-8\r\n"))
+    assert(r2.contains("Content-Type: text/html; charset=utf-8\r\n"))
+    assert(r2.contains("Content-Type: text/calendar; charset=utf-8; method=CANCEL\r\n"))
+
+    // 3. Invalid calendar_method rejected
+    let bad = basic()
+    bad.calendar = ics
+    bad.calendar_method = "REQUEST\r\nX-Evil: 1"
+    bad.render() ! { assert(E is .invalid) }
+}
+
+test "Rendering: RFC 2047 Q-encoding and auto header encoding" {
+    let m = basic()
+    m.header_encoding = smtp.HeaderEncoding.quoted_printable
+    m.subject = "Grüße aus Köln — über 100% Spaß?"
+    m.from = "Zoë Ångström <zoe@example.com>"
+    let rendered = render(m)
+    assert(wire_safe(rendered))
+    let raw_hdrs = rendered.range(0, rendered.index_of("\r\n\r\n") ! 0)
+    assert(longest_line(raw_hdrs) <= 76)
+    let hdrs = headers_of(rendered)
+    assert(hdrs.contains("Subject: =?utf-8?Q?Gr=C3=BC=C3=9Fe_aus_K=C3=B6ln"))
+    assert(hdrs.contains("=3F?="))
+    assert(hdrs.contains("From: =?utf-8?Q?Zo=C3=AB"))
+
+    // Auto mode: mostly ASCII -> Q-encoding; mostly non-ASCII -> B-encoding
+    let m_latin = basic()
+    m_latin.header_encoding = smtp.HeaderEncoding.auto
+    m_latin.subject = "Meeting at Café"
+    assert(headers_of(render(m_latin)).contains("Subject: =?utf-8?Q?"))
+
+    let m_cjk = basic()
+    m_cjk.header_encoding = smtp.HeaderEncoding.auto
+    m_cjk.subject = "日本語の件名テスト"
+    assert(headers_of(render(m_cjk)).contains("Subject: =?utf-8?B?"))
+}
+
+test "Rendering: format_date_in matches format_date and NUL injection is rejected" {
+    let dt = time.DateTime.new(2026, 9, 22, 14, 7, 9) ! { assert(false) return }
+    let stack: [u8 x 31] = @undefined
+    let n = smtp.format_date_in(dt, &stack)
+    assert(n == 31)
+    assert((&stack[0 .. n]).to_string() == smtp.format_date(dt))
+    assert(smtp.format_date(dt) == "Tue, 22 Sep 2026 14:07:09 +0000")
+
+    // NUL byte injection in subject, header, and malformed message_id
+    let m1 = basic()
+    m1.subject = "Hi\x00Evil"
+    m1.render() ! { assert(E is .invalid) }
+    let m2 = basic()
+    m2.headers.set("X-Tag", "a\x00b")
+    m2.render() ! { assert(E is .invalid) }
+    let m3 = basic()
+    m3.message_id = "<@>"
+    m3.render() ! { assert(E is .invalid) }
+    let m4 = basic()
+    m4.message_id = "<a@b><c@d>"
+    m4.render() ! { assert(E is .invalid) }
+}
