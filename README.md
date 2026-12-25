@@ -14,7 +14,7 @@ vman install github.com/0xlorenz/valk-smtp
 
 ## Quick start
 
-```rust
+```v
 use smtp
 
 let message = smtp.Message {
@@ -40,7 +40,7 @@ smtp.send(config, message) ! panic("Not sent: %{E.message}")
 
 For production throughput with DKIM signing and retries, use a connection pool:
 
-```rust
+```v
 let signer = smtp.DkimSigner.from_file("example.com", "mail", "/etc/dkim/mail.key") ! panic("%{E.message}")
 let pool = smtp.pool(smtp.Config { host: "smtp.example.com", dkim: signer }, smtp.PoolConfig {
     max_connections: 8, max_idle: 4, idle_timeout_ms: 60000, max_retries: 2
