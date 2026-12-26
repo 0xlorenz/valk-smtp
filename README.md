@@ -2,7 +2,7 @@
 
 Send standards-compliant email from pure [Valk](https://valk-lang.dev) — SMTP with STARTTLS, mTLS, OAuth2, connection pooling, DKIM signing, streaming attachments, and a full MIME builder.
 
-**[Example](example/) · [API Reference](docs/api.md) · [Full API](docs/api-full.md)**
+**[API Reference](docs/api.md) · [Full API](docs/api-full.md)**
 
 ## Install
 
